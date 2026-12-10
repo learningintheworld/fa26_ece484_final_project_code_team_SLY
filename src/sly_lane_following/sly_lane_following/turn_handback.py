@@ -5,6 +5,8 @@ import math
 import cv2
 import numpy as np
 
+from .geometry import pursuit_target
+
 
 def unit(vector):
     length = np.linalg.norm(vector)
@@ -30,6 +32,26 @@ def resample(curve):
     arc = np.r_[0., np.cumsum(np.linalg.norm(np.diff(curve, axis=0), axis=1))]
     samples = np.linspace(0., arc[-1], 1 + math.ceil(arc[-1] / .06))
     return np.column_stack([np.interp(samples, arc, curve[:, dim]) for dim in (0, 1)])
+
+
+def registered_prefix(curve, approach, reach, tolerance, lookahead):
+    """Keep only the contiguous registered arc that supports the issued pursuit target."""
+    if (len(curve) < 2 or len(approach) < 2 or not np.isfinite(curve).all()
+            or not np.isfinite(approach).all() or np.any(np.linalg.norm(curve, axis=1) > reach)
+            or unit(curve[-1] - curve[0]) @ unit(approach[-1] - approach[0]) < .8):
+        raise ValueError('TURN_REFERENCE_OUTSIDE_APPROACH')
+    supported = np.linalg.norm(curve[:, None] - approach[None], axis=2).min(axis=1) <= tolerance
+    gaps = np.flatnonzero(~supported)
+    if not len(gaps):
+        return curve
+    end = int(gaps[0])
+    prefix = curve[:end]
+    if (end < 4 or supported[end:].any() or np.linalg.norm(prefix[-1] - prefix[0]) < .30
+            or unit(prefix[-1] - prefix[0]) @ unit(approach[-1] - approach[0]) < .8
+            or not np.allclose(pursuit_target(prefix, lookahead), pursuit_target(curve, lookahead),
+                               atol=1e-6, rtol=0)):
+        raise ValueError('TURN_REFERENCE_OUTSIDE_APPROACH')
+    return prefix
 
 
 class Paint:
@@ -225,10 +247,11 @@ class TurnHandback:
         if correction is None:
             raise ValueError('TURN_REFERENCE_REGISTRATION_LOST')
         approach=move(item[1])+correction
-        if (len(curve)<2 or np.max(np.linalg.norm(curve,axis=1))>paint.projector.cfg['single_observed_target_max_m']
-                or np.linalg.norm(curve[:,None]-approach[None],axis=2).min(axis=1).max()>paint.projector.cfg['field_width_radius_m']
-                or unit(curve[-1]-curve[0])@unit(approach[-1]-approach[0])<.8):
-            raise ValueError('TURN_REFERENCE_OUTSIDE_APPROACH')
+        cfg = paint.projector.cfg
+        prefix = registered_prefix(curve, approach, cfg['single_observed_target_max_m'],
+                                   cfg['field_width_radius_m'], cfg['lookahead_m'])
+        if len(prefix) < len(curve):
+            lane.path = tuple(map(tuple, prefix))
 
     def fused_turn(self, lane, paint, motion):
         """Reconstruct both island hypotheses using this exposure and earlier signed paint."""

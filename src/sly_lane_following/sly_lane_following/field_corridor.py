@@ -3,7 +3,8 @@ import copy
 
 import numpy as np
 
-from .geometry import smooth_boundary
+from .geometry import pursuit_target, smooth_boundary
+from .exit_handoff import observed_exit
 from .handoff import near_evidence, relative_to_path
 from .observed_corridor import ObservedCorridor, SUPPORT_FAILURES, agreement
 from .turn_recovery import IslandTurn
@@ -67,6 +68,7 @@ class FieldCorridor(ObservedCorridor):
         self.outer_id = self.outer_stamp = self.outer_points = None
         self.pending_outer = None
         self.outer_count = 0
+        self.exit_witness = None
         self.returning_pair = None
         self.anchor_role = None
         self.last_signed = set()
@@ -418,7 +420,30 @@ class FieldCorridor(ObservedCorridor):
         return valid[0] if len(valid) == 1 else None
 
     def choose(self, result, stamp, camera, old, by, base, reason):
-        points, meta = super().choose(result, stamp, camera, old, by, base, reason)
+        normal = None
+        try:
+            normal = super().choose(result, stamp, camera, old, by, base, reason)
+        except ValueError as error:
+            if str(error) not in ('WIDTH_CHANGED', 'NO_RELIABLE_SINGLE_BOUNDARY'):
+                raise
+            reason = str(error)
+        if normal is None or old.exit_witness is not None and reason in (
+                None, 'WIDTH_CHANGED', 'NO_RELIABLE_SINGLE_BOUNDARY', 'NO_SUPPORTED_EGO_PAIR'):
+            try:
+                handoff = observed_exit(self, result, stamp, camera, old, by, reason, signed_separation)
+            except ValueError:
+                handoff = None
+            if handoff is not None:
+                # Return to the ordinary solver as soon as the same measured
+                # side independently supplies the target within calibration error.
+                if (normal is None or normal[1].get('observed_id') != handoff[1]['observed_id']
+                        or np.linalg.norm(pursuit_target(normal[0], self.cfg['lookahead_m']) -
+                                          pursuit_target(handoff[0], self.cfg['lookahead_m'])) > self.site_radius):
+                    return handoff
+        self.exit_witness = None
+        if normal is None:
+            raise ValueError(reason)
+        points, meta = normal
         self.downstream_pair = None
         # Successful single-side tracking must still listen for a returning
         # opposite edge. The original recovery path runs only after a rejection.
@@ -457,6 +482,7 @@ class FieldCorridor(ObservedCorridor):
                 raise ValueError('FIELD_EXIT_WRONG_CORRIDOR')
         if meta.get('observation_mode') == 'field_turn_reference':
             meta['field_perimeter'] = diag.copy()
+            self.exit_witness = None
             return  # A registered prefix supplies a target, not a new boundary identity.
         self.anchor_role = None
         self.last_signed = set()
@@ -469,3 +495,4 @@ class FieldCorridor(ObservedCorridor):
                 self.anchor_role = next(((side,key) for side,key in self.ids.items()
                                          if key == identity and (side,key) in self.last_signed),None)
         meta['field_perimeter'] = diag.copy()
+        self.exit_witness = meta.pop('_exit_witness', None)

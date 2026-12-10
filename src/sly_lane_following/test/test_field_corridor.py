@@ -238,3 +238,66 @@ def test_two_current_edges_reconfirm_after_metric_history_expires():
     assert trial.resolve_conflicting_offers({}, stamp, CAM, corridor, competing, offers) is None
     corridor.observed[2] = (stamp-300_000_000, np.asarray(by[2]['points']))
     assert trial.resolve_conflicting_offers({}, stamp, CAM, corridor, by, offers) is None
+
+
+def test_exit_transition_requires_a_forward_arc_and_distinguishes_the_divider():
+    from sly_lane_following.exit_handoff import blend_observed_paths, matches_paint
+    x = np.linspace(4., 6., 15)
+    line = np.column_stack((x, .2*x))
+    assert matches_paint(line + [0., .025], line, .175)
+    for other in (line[::-1], line+[0., 3.53], line+[5., 0.]):
+        assert not matches_paint(other, line, .175)
+    result = blend_observed_paths(line, line+[0., .4], 0., 1.5, 7.)
+    np.testing.assert_allclose(result[0], line[0])
+    np.testing.assert_allclose(result[-1], line[-1])
+    halfway = blend_observed_paths(line, line+[0., .4], .75, 1.5, 7.)
+    np.testing.assert_allclose(np.diff(halfway[:, 1]) / np.diff(halfway[:, 0]), .2)
+    completed = blend_observed_paths(line, line+[0., .4], 1.5, 1.5, 7.)
+    np.testing.assert_allclose(completed[[0,-1]], line[[0,-1]]+[0., .4])
+    with pytest.raises(ValueError):
+        blend_observed_paths(line, line[::-1], .1, 1.5, 7.)
+
+
+def test_exit_handoff_requires_current_paint_and_unique_physical_edges():
+    from types import SimpleNamespace
+    from sly_lane_following.exit_handoff import observed_exit
+    from sly_lane_following.field_corridor import signed_separation
+
+    width = 3.53
+    x = np.linspace(4., 9., 81)
+    center = np.column_stack((x, np.zeros_like(x)))
+    curves = {31: center+[0., 1.5*width], 97: center+[0., width/2],
+              11: center-[0., width/2]}
+    # Test calibration maps 10 pixels to one metre on this synthetic strip.
+    class Projection:
+        def project(self, pixels, camera):
+            return (np.asarray(pixels)-100.)/10., np.ones(len(pixels), dtype=bool)
+    by = {k: dict(points=p, knots=p*10.+100.) for k,p in curves.items()}
+    mask = np.full((180, 215), 255, np.uint8)
+    frame = dict(_field_curves=curves, _field_mask=mask,
+                 _field_motion=lambda pts, _: np.asarray(pts)-[.01,0.])
+    roles = dict(left=97, right=11)
+    cfg = dict(width_change_max_m=.3, single_observed_target_max_m=7., single_fit_arc_m=1.5)
+    tracker = SimpleNamespace(cfg=cfg, ids=roles, epoch=2, outer_side='left', site_width=width,
+                              site_radius=.175, projector=Projection(), boundary=lambda pts, _: pts,
+                              single_boundary_window=lambda path, _: path[:24],
+                              field_diagnostic=dict(state='tracked', id=31))
+    old = SimpleNamespace(ids=roles, epoch=2, previous_path=center[:24], observed={k:(10**9,p) for k,p in curves.items()},
+                          previous_path_stamp=10**9, last_dual=10**9, last_choice='single_right',
+                          exit_witness=None, widths=[width], need_ego_pair=False,
+                          single_travel_bound=0., single_limit=lambda *args: {})
+    def pick(now=1_033_000_000):
+        return observed_exit(tracker, frame, now, None, old, by, 'WIDTH_CHANGED', signed_separation)
+    path, meta = pick()
+    assert meta['observation_mode']=='mixed_exit_handoff' and meta['observed_id']==97
+    assert np.all(np.linalg.norm(path,axis=1)<=7.)
+    old.exit_witness = meta['_exit_witness']
+    assert pick(old.previous_path_stamp+2_000_000_000) is None
+    curves[5] = curves[97].copy()
+    assert pick() is None
+    del curves[5]
+    curves[5] = center.copy()
+    assert pick() is None
+    del curves[5]
+    mask.fill(0)
+    assert pick() is None

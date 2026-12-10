@@ -55,3 +55,13 @@ def test_station_tracks_actual_lookahead_on_a_long_arc():
     _, station, _ = reference.cursor
     np.testing.assert_allclose(station[0], [5., 0.])
     assert station[1, 0] > station[0, 0]
+
+
+def test_registered_tail_may_be_dropped_only_beyond_an_unchanged_target():
+    from sly_lane_following.turn_handback import registered_prefix
+    x = np.linspace(4., 6., 11)
+    path = np.column_stack((x, np.zeros_like(x)))
+    np.testing.assert_array_equal(registered_prefix(path, path[:-1], 7., .175, 5.), path[:-1])
+    for registration,lookahead in [(path[:-1], 6.), (path[1:], 5.), (np.delete(path, 4, axis=0), 5.)]:
+        with pytest.raises(ValueError, match='OUTSIDE_APPROACH'):
+            registered_prefix(path, registration, 7., .175, lookahead)
