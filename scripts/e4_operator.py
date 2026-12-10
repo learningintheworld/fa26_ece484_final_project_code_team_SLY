@@ -165,6 +165,22 @@ def make_window(client, read_status):
     return OperatorWindow()
 
 
+def release_notice(phase, failure):
+    if failure:
+        reasons = {
+            'BRAKE_RELEASE_TIMEOUT': '等待制动释放回报超时',
+            'GEAR_CHANGED': '前进挡回报已改变',
+            'FORWARD_REQUEST_WITHDRAWN': '前进请求已撤销',
+            'MANUAL_OVERRIDE': '驾驶员已接管',
+            'STALE_PACMOD_FEEDBACK': '线控反馈已过期',
+        }
+        detail = f'{reasons[failure]} ({failure})' if failure in reasons else failure
+        return '起步已中止 · ' + detail
+    if phase == 'RELEASING_BRAKE':
+        return '等待两条制动释放回报，油门保持为零'
+    return ''
+
+
 def main():
     if any(os.getenv(k) for k in ('SSH_CONNECTION','SSH_TTY','TMUX','STY')) or not (
             os.getenv('DISPLAY') or os.getenv('WAYLAND_DISPLAY')):
@@ -180,9 +196,10 @@ def main():
     node = rclpy.create_node('sly_e4_operator_display')
     status = {}
     updated = 0.
+    last_release_notice = ''
 
     def on_status(msg):
-        nonlocal status, updated
+        nonlocal status, updated, last_release_notice
         age = node.get_clock().now().nanoseconds * 1e-9 - (
             msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9)
         if not -.05 <= age <= .5:
@@ -191,13 +208,14 @@ def main():
             if row.name == 'sly/control' and row.hardware_id == 'e4':
                 status = {entry.key: entry.value for entry in row.values}
                 updated = time.monotonic()
+                last_release_notice = release_notice('', status.get('brake_release_failure'))
 
     node.create_subscription(DiagnosticArray, '/sly/control/status', on_status, 1)
 
     def read_status():
         rclpy.spin_once(node, timeout_sec=0.)
         if time.monotonic() - updated > .5:
-            return '等候当前车辆状态'
+            return '等候当前车辆状态' + ('\n上次反馈 · ' + last_release_notice if last_release_notice else '')
         line = ' · '.join(str(status[k]) for k in (
             'state', 'e4_state', 'command_source', 'readiness_reason', 'reason') if status.get(k))
         now = node.get_clock().now().nanoseconds * 1e-9
@@ -214,6 +232,9 @@ def main():
             traffic = '测距点云在线，等待有效牌距'
         else:
             traffic = '缺测距点云，无法触发新停车'
+        notice = release_notice(status.get('e4_state'), status.get('brake_release_failure'))
+        if notice:
+            line += '\n' + notice
         return line + '\n' + vision + ' · ' + traffic
 
     client = OperatorClient()

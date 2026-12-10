@@ -4,7 +4,7 @@ set -eo pipefail
 root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 action="${1:-help}"
 if [[ "$action" == help ]]; then
-  echo 'Usage: bash scripts/e4.sh devices|stack|operator|record|session|diagnose-session|repair-gpu|diagnose|setup|build|camera|dbw|joy|vision|vision-night|vision-cpu|vision-night-cpu|diagnose-night|observe|drive|view|record|enable|stop|reset'
+  echo 'Usage: bash scripts/e4.sh devices|stack|operator|record|session|diagnose-session|repair-gpu|diagnose|setup|build|camera|dbw|joy|vision|vision-night|vision-cpu|vision-night-cpu|diagnose-night|observe|drive|view|view-all|record|enable|stop|reset'
   echo 'devices [camera ouster dbw] | stack [--stop-sign] [--lidar-mode stop-range|clearance] [--model v3|night] [--device cuda-local|cuda-private|cpu] [--observe] [--diagnostics]'
   echo 'stack or perception [--field-outer left|right|off] (GEM07 surveyed track; off selects width only)'
   echo 'operator (local E/U and W/A/D/S window for stack)'
@@ -118,6 +118,7 @@ case "$action" in
     exec "$python_bin" -c 'from sly_lane_following.adapter import main; main()' --ros-args \
       -p platform:=e4 -p dry_run:="$dry_run" -p hardware_config:="$config/e4_adapter.yaml" -p unverified_observe:=true
     ;;
+  view-all) exec ros2 launch "$root/scripts/e4_views.launch.xml" ;;
   view) exec ros2 run rqt_image_view rqt_image_view /sly/lane/debug_image ;;
   record)
     if (( $# )); then exec "$python_bin" "$root/scripts/e4_record.py" "$@"; fi

@@ -61,7 +61,7 @@ def main(case):
         senders[topic] = io.create_publisher(msg_type, topic, 8)
     operator = OperatorClient()
     keys = set()
-    path_on = case in ('prearmed', 'static')
+    path_on = case in ('prearmed', 'static', 'brake-timeout')
     def heartbeat():
         stamp = io.get_clock().now().to_msg()
         h = Header(stamp=stamp, frame_id='GEM07')
@@ -74,7 +74,7 @@ def main(case):
             ('global', GlobalRpt(header=h, enabled=bus['enabled'])),
             ('shift', SystemRptInt(header=h, output=bus['gear'])),
             ('steering', SystemRptFloat(header=h, output=0.)),
-            ('brake', SystemRptFloat(header=h, output=bus['brake'])),
+            ('brake', SystemRptFloat(header=h, output=.3 if case=='brake-timeout' and bus['gear']==3 and bus['brake']==0. else bus['brake'])),
             ('vehicle_speed', VehicleSpeedRpt(header=h, vehicle_speed=measured, vehicle_speed_valid=True))):
             senders['/pacmod/'+topic+'_rpt'].publish(msg)
         if path_on:
@@ -100,6 +100,12 @@ def main(case):
             until(lambda: state.get('auto_readiness')=='PATH_READY')
         operator.enable()
         until(lambda:state.get('permit_latched')=='True')
+        if case == 'brake-timeout':
+            until(lambda:state.get('brake_release_failure')=='BRAKE_RELEASE_TIMEOUT', timeout=7.)
+            assert bus['max_throttle'] == 0.
+            until(lambda:any(e['event']=='BRAKE_RELEASE_ABORTED' and e['reason']=='BRAKE_RELEASE_TIMEOUT' for e in events))
+            print('brake-timeout: zero throttle, status and event both identify release timeout')
+            return
         if case in ('late-path','range-loss'):
             assert bus['throttle']==0. and state.get('auto_readiness')!='PATH_READY'
             path_on = True
@@ -114,6 +120,9 @@ def main(case):
             path_on=True
         until(lambda:any(e['event']=='NONZERO_SPEED_FEEDBACK' for e in events))
         until(lambda:state.get('command_source')=='AUTO' and bus['throttle']>0.)
+        milestones = [e['event'] for e in events]
+        ordered = ['BRAKE_RELEASE_REQUESTED','BRAKE_RELEASE_CONFIRMED','THROTTLE_PUBLISHED','NONZERO_SPEED_FEEDBACK']
+        assert [name for name in milestones if name in ordered] == ordered
         assert 0 < bus['max_throttle'] <= .24+1e-6
         if case == 'static':
             assert bus['max_throttle'] > .2

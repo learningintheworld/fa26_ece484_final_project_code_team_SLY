@@ -643,6 +643,8 @@ class HighbayAdapter(Adapter):
                 self.start_marker('HARDWARE_OR_SESSION_FAULT', reason=fault)
             m.stop(fault)
         if self.platform=='e4' and competing:
+            if self.e4_state == 'RELEASING_BRAKE':
+                self.abort_brake_release('COMPETING_PUBLISHER')
             self.ever_armed=False
             self.e4_state='RELEASED'
         m.terminal_limit=self.terminal_limit
@@ -729,7 +731,7 @@ class HighbayAdapter(Adapter):
                     or ('OBSERVE_ONLY' if self.dry else 'AWAIT_OPERATOR'))
         if self.modular_stack:
             now = self.now()
-            values.update(command_source=self.selection.source, stop_sign=m.stop_sign, permit_latched=m.armed,
+            values.update(brake_release_failure=self.release_failure, command_source=self.selection.source, stop_sign=m.stop_sign, permit_latched=m.armed,
                           brake_latched=bool(link and link.braked), auto_reauth_required=m.auto_reauth,
                           range_available=m.range_available(now), scan_stamp_s=m.scan_stamp,
                           stop_observation_stamp_s=m.objects_stamp,

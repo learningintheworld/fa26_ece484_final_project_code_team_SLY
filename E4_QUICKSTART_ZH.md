@@ -31,6 +31,8 @@ bash scripts/e4.sh build
 
 断图后松开 **W**，车辆停车等待。原许可有效时，20 秒内重新确认本车道可自动交回。显示 `WAIT_REAUTHORIZE` 时，确认车道、停稳后再按 **E**。
 
+首次挂入前进挡后，操作员窗口显示“等待两条制动释放回报”，此时油门为零。起步中止时窗口显示原因，详见本次 `events.jsonl` 的 `BRAKE_RELEASE_ABORTED`。GEM07 暂用释放阈值 `brake_release_max: 0.02`，需用现场松刹车回报复核。
+
 窗口失焦会撤权。结束自驾按 **U**，确认车速为零、空挡且 PACMod 失能。人工驾驶结束由驾驶员停车。在 record 窗口按 **Ctrl+C**，等录包显示 `Finalized` 后再拷贝。
 
 ## 场地巡线（四终端）
@@ -44,6 +46,15 @@ bash scripts/e4.sh record fusion
 bash scripts/e4.sh operator
 ```
 
+可选的第 5 个终端用来同时查看两幅前视相机叠加画面。先启动 `stack` 或 `perception`，再打开查看器，最后回到操作员窗口按 **E**。驾驶时点击查看器会使操作员窗口失焦并撤权。
+
+```bash
+cd ~/sly_public
+bash scripts/e4.sh view-all
+```
+
+一个窗口显示车道边界、中心线及有效的 Pure Pursuit 目标；另一个显示 STOP、行人和锥桶检测框，有有效牌距时标注米数。两幅图按各自话题刷新。只看车道用 `bash scripts/e4.sh view`。
+
 | 命令或参数 | 作用 |
 |---|---|
 | `bash scripts/e4.sh stop` | 单独请求停车撤权 |
@@ -56,6 +67,26 @@ bash scripts/e4.sh operator
 | `bash scripts/e4.sh diagnose-session --device cuda-private --model night` | 检查车上私有 GPU 环境 |
 | `bash scripts/e4.sh repair-gpu` | 安装或修复当前用户的 GPU 环境 |
 | `bash scripts/e4.sh perception --model night --device cpu` | CPU 纯感知观察 |
+
+## 清除 `MANUAL_OVERRIDE`
+
+仅在车辆停稳、空挡、驻车制动已拉紧且人工接管动作已结束时操作。关闭 SLY `stack` 和官方手柄控制程序，保留 PACMod 驱动。
+
+```bash
+source /opt/ros/humble/setup.bash
+source ~/gem_ws/install/setup.bash
+ros2 topic echo /pacmod/global_rpt --once
+ros2 topic info /pacmod/global_cmd
+```
+
+确认回报为 `enabled: false`、`override_active: true`，命令话题的 `Publisher count: 0` 且 PACMod 驱动仍在订阅，再执行一次：
+
+```bash
+ros2 topic pub --once /pacmod/global_cmd pacmod2_msgs/msg/GlobalCmd '{enable: false, clear_override: true, ignore_override: false}'
+ros2 topic echo /pacmod/global_rpt --once
+```
+
+看到 `enabled: false`、`override_active: false` 表示已清除接管，车辆仍未使能。若接管持续或再次出现，保持驻车，请现场人员核对接管来源。
 
 ## 取走数据
 

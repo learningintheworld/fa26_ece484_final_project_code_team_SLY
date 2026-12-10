@@ -1,0 +1,5 @@
+<launch>
+  <let name="viewer" value="$(find-pkg-prefix rqt_image_view)/lib/rqt_image_view/rqt_image_view"/>
+  <executable cmd="$(var viewer) /sly/lane/debug_image" name="lane_view"/>
+  <executable cmd="$(var viewer) /sly/objects/debug_image" name="object_view"/>
+</launch>

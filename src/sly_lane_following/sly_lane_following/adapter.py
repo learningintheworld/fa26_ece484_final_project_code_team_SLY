@@ -69,6 +69,10 @@ class Adapter(Node):
                 from std_msgs.msg import String
                 from pacmod2_msgs.msg import MotorRpt1
                 self.startup_pub = self.create_publisher(String, '/sly/control/startup_event', 32)
+                self.release_after_ns = None
+                self.release_last_ns = 0
+                self.release_count = 0
+                self.release_failure = ''
                 self.attempt = 0
                 self.start_markers = set()
                 self.motor_position = None
@@ -81,6 +85,10 @@ class Adapter(Node):
             self.gate.max_steering=float(self.cfg.get('max_front_steering',.25))
             if mission_adapter and not self.dry and self.cfg.get('vehicle_id')!='GEM07':
                 raise ValueError('Active e4 traffic control requires the GEM07 profile')
+            if self.modular_stack and not self.dry:
+                threshold = self.cfg.get('brake_release_max')
+                if type(threshold) not in (int, float) or not 0 <= threshold < self.cfg['shift_brake']:
+                    raise ValueError('Invalid or missing GEM07 brake_release_max')
             if not self.dry and not self.hardware_ready():
                 if not self.get_parameter('unverified_observe').value:
                     raise ValueError('Hardware profile unverified: remain dry_run until direction, speed and braking are tested')
@@ -124,6 +132,7 @@ class Adapter(Node):
     def begin_start_attempt(self):
         if self.modular_stack:
             self.attempt += 1
+            self.release_failure = ''
             self.start_markers.clear()
             self.start_marker('OPERATOR_E')
 
@@ -180,6 +189,16 @@ class Adapter(Node):
         self.bus_fault=any(getattr(m,k) for k in ('veh_can_timeout','str_can_timeout','brk_can_timeout','usr_can_timeout','user_can_read_errors'))
         self.report_times['global']=self.feedback_receipt(m)
     def report(self,key,m):
+        if self.modular_stack and self.e4_state == 'RELEASING_BRAKE':
+            if key == 'gear' and m.output != 3:
+                self.abort_brake_release('GEAR_CHANGED')
+            if key == 'brake' and self.release_after_ns is not None:
+                stamp = m.header.stamp.sec * 10**9 + m.header.stamp.nanosec
+                if stamp > self.release_after_ns and stamp > self.release_last_ns:
+                    self.release_pair_start_ns = self.release_last_ns
+                    self.release_last_ns = stamp
+                    low = 0 <= m.output <= self.cfg['brake_release_max']
+                    self.release_count = self.release_count + 1 if low and self.feedback_receipt(m) != -math.inf else 0
         if not math.isfinite(m.output):
             self.report_times[key] = -math.inf
             return
@@ -284,6 +303,12 @@ class Adapter(Node):
         if self.modular_stack:
             self.start_marker('PHASE_' + state)
 
+    def abort_brake_release(self, reason):
+        if not self.release_failure:
+            self.release_failure = reason
+            self.start_marker('BRAKE_RELEASE_ABORTED', reason=reason)
+        self.gate.disarm(reason)
+
     def global_command(self,enabled):
         GlobalCmd=self.types[0]
         msg=GlobalCmd(enable=enabled,clear_override=False)
@@ -293,6 +318,19 @@ class Adapter(Node):
     def send_e4(self,speed,steering):
         _,FloatCmd,IntCmd,SteerCmd=self.types
         age=self.age_clock()
+        if self.e4_state == 'RELEASING_BRAKE':
+            if self.override:
+                self.abort_brake_release('MANUAL_OVERRIDE')
+            elif not self.gate.enabled:
+                self.abort_brake_release(self.gate.reason or 'PERMIT_WITHDRAWN')
+            elif not self.enabled_report:
+                self.abort_brake_release('PACMOD_DISABLED')
+            elif self.gear != 3:
+                self.abort_brake_release('GEAR_CHANGED')
+            elif not speed > 0.:
+                self.abort_brake_release('FORWARD_REQUEST_WITHDRAWN')
+            elif age - self.phase_at >= 3.:
+                self.abort_brake_release('BRAKE_RELEASE_TIMEOUT')
         if self.override:
             # Physical takeover has priority; do not brake or shift against it.
             self.global_command(False)
@@ -319,6 +357,11 @@ class Adapter(Node):
             self.global_command(False)
             self.ever_armed=False;self.set_e4_state('RELEASED')
             return
+        if (self.e4_state == 'RELEASING_BRAKE' and self.release_count >= 2
+                and fresh('gear') and fresh('global') and fresh('brake')
+                and 0 <= self.get_clock().now().nanoseconds - self.release_pair_start_ns <= 500_000_000):
+            self.start_marker('BRAKE_RELEASE_CONFIRMED', reports=self.release_count)
+            self.set_e4_state('DRIVING')
         state=self.e4_state
         self.global_command(state!='DISABLING')
         throttle=0.;brake=float(self.cfg['shift_brake'])
@@ -331,7 +374,17 @@ class Adapter(Node):
             if stationary and fresh('brake') and self.brake>.5 and self.enabled_report:
                 self.pubs['shift'].publish(IntCmd(command=3))
                 if fresh('gear') and self.report_times['gear']>=self.phase_at and self.gear==3:
-                    self.set_e4_state('DRIVING')
+                    if not self.modular_stack:
+                        self.set_e4_state('DRIVING')
+                    elif not speed > 0.:
+                        self.abort_brake_release('FORWARD_REQUEST_WITHDRAWN')
+                    else:
+                        self.release_after_ns = None
+                        self.release_last_ns = self.release_count = 0
+                        self.set_e4_state('RELEASING_BRAKE')
+                        brake = 0.
+        elif state == 'RELEASING_BRAKE':
+            brake = 0.
         elif state=='DRIVING':
             throttle=min(self.cfg['max_throttle'],max(0.,self.cfg['speed_kp']*(speed-self.speed))) if speed>0 else 0.
             brake=self.cfg['stop_brake'] if speed<=0 or self.speed>speed+.1 else 0.
@@ -351,6 +404,9 @@ class Adapter(Node):
                 self.ever_armed=False;self.set_e4_state('IDLE')
         self.pubs['accel'].publish(FloatCmd(command=float(throttle)))
         self.pubs['brake'].publish(FloatCmd(command=float(brake)))
+        if self.e4_state == 'RELEASING_BRAKE' and self.release_after_ns is None:
+            self.release_after_ns = self.get_clock().now().nanoseconds
+            self.start_marker('BRAKE_RELEASE_REQUESTED', threshold=self.cfg['brake_release_max'])
         if self.modular_stack and throttle > 0.:
             self.start_marker('THROTTLE_PUBLISHED', throttle=throttle, brake_command=brake,
                               requested_speed_mps=speed)
