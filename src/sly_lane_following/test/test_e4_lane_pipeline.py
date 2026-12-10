@@ -81,7 +81,7 @@ def test_replay_stale_or_wrong_frame_is_never_a_positive_request():
                  path=[[4., 0.], [6., 0.]], vision='VISION_VALID_PIXELS_ONLY',
                  metric='MODEL_GROUND_PROJECTION', mode='dual', valid=True, epoch='x')
     pp = PathFollower(GEOMETRY)
-    assert pp.follow(frame, 1_100_000_000)['speed'] == pytest.approx(.4)
+    assert pp.follow(frame, 1_100_000_000)['speed'] == pytest.approx(2.)
     assert pp.follow(frame, 1_500_000_001)['speed'] == 0.
     assert pp.follow(dict(frame, frame_id='map'), frame['stamp_ns'])['speed'] == 0.
     assert pp.follow(dict(frame, valid=False), frame['stamp_ns'])['speed'] == 0.

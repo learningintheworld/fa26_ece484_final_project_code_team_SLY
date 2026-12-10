@@ -20,6 +20,7 @@ def wrap(angle):
 
 @dataclass
 class Lane:
+    speed_ceiling = 1.0
     stamp: float
     speed: float
     steer: float
@@ -33,7 +34,7 @@ class Lane:
     def error(self):
         if not all(math.isfinite(v) for v in (self.speed, self.steer, self.stamp)):
             return 'INVALID_LANE_COMMAND'
-        if self.speed < 0 or self.speed > 1.001 or abs(self.steer) > .6:
+        if self.speed < 0 or self.speed > self.speed_ceiling + .001 or abs(self.steer) > .6:
             return 'INVALID_LANE_COMMAND'
         if self.speed > 0:
             if self.metric != 'MODEL_GROUND_PROJECTION' or len(self.path) < 2:
@@ -150,6 +151,7 @@ def confirmed_other_side(path, x, y):
 
 class HighbayMission:
     """One authorization per trial; motion/clock faults never automatically rearm."""
+    speed_ceiling = 1.0
     def __init__(self, mode='wait_lane', budget=20., *, profile='commissioning', front=FRONT, rear=REAR,
                  max_speed=.2, adaptive=False, sign_to_line=0., zero_speed_tolerance=1e-6, recover_lane=False, lidar_mode="clearance",
                  obstacle_blind_margin=0.):
@@ -157,7 +159,7 @@ class HighbayMission:
             raise ValueError('Invalid Highbay start mode or travel budget')
         if profile not in ('commissioning','marked_lap') or (profile=='marked_lap' and mode!='wait_lane'):
             raise ValueError('Marked-lap operation requires wait_lane')
-        if not all(math.isfinite(v) for v in (front,rear,max_speed,sign_to_line)) or not .05<=max_speed<=1.:
+        if not all(math.isfinite(v) for v in (front,rear,max_speed,sign_to_line)) or not .05<=max_speed<=self.speed_ceiling:
             raise ValueError('Invalid traffic geometry or speed limit')
         self.obstacle_blind_margin = float(obstacle_blind_margin)
         if not math.isfinite(self.obstacle_blind_margin) or self.obstacle_blind_margin < 0:

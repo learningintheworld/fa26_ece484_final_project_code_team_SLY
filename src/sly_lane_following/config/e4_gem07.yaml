@@ -1,7 +1,9 @@
 # GEM07 only. Brake commands, throttle limit and speed gain come from the team's vehicle test.
 vehicle_id: GEM07
 hardware_verified: true
-max_speed: 0.4
+max_speed: 2.0
+legacy_max_speed: 0.4  # Older combined-node sessions.
+startup_trigger_limit: 0.60  # Normalized joystick equivalent, first pull-away only.
 max_front_steering: 0.44
 keyboard_front_steering: 0.25  # radians, front wheels
 deadman_button: 4

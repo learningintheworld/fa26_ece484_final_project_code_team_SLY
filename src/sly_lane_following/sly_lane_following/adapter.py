@@ -81,11 +81,17 @@ class Adapter(Node):
             self.types=(GlobalCmd,SystemCmdFloat,SystemCmdInt,PositionWithSpeed)
             path=self.get_parameter('hardware_config').value
             if path:self.cfg=yaml.safe_load(Path(path).read_text())
+            if not self.modular_stack and 'legacy_max_speed' in self.cfg:
+                self.cfg['max_speed'] = self.cfg['legacy_max_speed']
             self.gate.max_speed=float(self.cfg.get('max_speed',.2))
             self.gate.max_steering=float(self.cfg.get('max_front_steering',.25))
             if mission_adapter and not self.dry and self.cfg.get('vehicle_id')!='GEM07':
                 raise ValueError('Active e4 traffic control requires the GEM07 profile')
             if self.modular_stack and not self.dry:
+                self.terminal_limit = self.gate.max_speed
+                trigger = self.cfg.get('startup_trigger_limit', 0.)
+                if type(trigger) not in (int, float) or not 0 <= trigger <= .60:
+                    raise ValueError('Invalid GEM07 startup trigger limit')
                 threshold = self.cfg.get('brake_release_max')
                 if type(threshold) not in (int, float) or not 0 <= threshold < self.cfg['shift_brake']:
                     raise ValueError('Invalid or missing GEM07 brake_release_max')
@@ -163,8 +169,11 @@ class Adapter(Node):
 
     def hardware_ready(self):
         c=self.cfg
+        speed = c.get('max_speed')
+        if type(speed) not in (int, float) or not 0 < speed <= (2. if self.modular_stack else .5):
+            return False
         return bool(c.get('hardware_verified')) and all(isinstance(c.get(k),(int,float)) and math.isfinite(c[k]) and 0<c[k]<=1
-            for k in ('stop_brake','shift_brake','max_throttle','speed_kp','max_speed','max_front_steering')) and c['shift_brake']>.5 and c['max_speed']<=.5 and c['max_front_steering']<=math.radians(35)
+            for k in ('stop_brake','shift_brake','max_throttle','speed_kp','max_front_steering')) and c['shift_brake']>.5 and c['max_front_steering']<=math.radians(35)
     def on_request(self,m):
         self.request=(m.header.stamp.sec+m.header.stamp.nanosec/1e9,m.drive.speed,m.drive.steering_angle)
         self.received=self.age_clock()
@@ -184,6 +193,8 @@ class Adapter(Node):
         if (self.modular_stack and self.feedback_time != -math.inf and self.gate.enabled
                 and 'THROTTLE_PUBLISHED' in self.start_markers and abs(self.speed) > 0.):
             self.start_marker('NONZERO_SPEED_FEEDBACK')
+            if self.e4_state == 'STARTING' and self.speed > 0.:
+                self.set_e4_state('DRIVING')
     def on_global(self,m):
         self.override=bool(m.override_active);self.enabled_report=bool(m.enabled)
         self.bus_fault=any(getattr(m,k) for k in ('veh_can_timeout','str_can_timeout','brk_can_timeout','usr_can_timeout','user_can_read_errors'))
@@ -339,7 +350,7 @@ class Adapter(Node):
         fresh=lambda key: 0<=age-self.report_times.get(key,-math.inf)<=.5
         stationary=(math.isfinite(self.speed) and abs(self.speed)<.05
                     and 0<=age-self.feedback_time<=.5)
-        if self.gate.enabled and self.e4_state=='DRIVING' and (not self.enabled_report or self.gear!=3):
+        if self.gate.enabled and self.e4_state in ('DRIVING','STARTING') and (not self.enabled_report or self.gear!=3):
             self.gate.disarm('PACMOD_NOT_READY')
         if self.gate.enabled and self.e4_state in ('ENABLING','BRAKING','SHIFTING') and age-self.phase_at>3.:
             if self.modular_stack:
@@ -361,7 +372,28 @@ class Adapter(Node):
                 and fresh('gear') and fresh('global') and fresh('brake')
                 and 0 <= self.get_clock().now().nanoseconds - self.release_pair_start_ns <= 500_000_000):
             self.start_marker('BRAKE_RELEASE_CONFIRMED', reports=self.release_count)
-            self.set_e4_state('DRIVING')
+            self.set_e4_state('STARTING' if self.cfg.get('startup_trigger_limit', 0.) else 'DRIVING')
+        if self.e4_state == 'STARTING':
+            # Only bootstrap fresh manual or observed-lane motion. A traffic cap,
+            # cached path or loss of the request returns to ordinary tracking.
+            manual = self.selection.source == 'KEYBOARD'
+            observed = self.mission.state == 'LANE_TRACK' and self.mission.lane is not None and (
+                self.mission.lane.mode in ('dual', 'single_left', 'single_right', 'mixed_near_left', 'mixed_near_right'))
+            blocked = self.mission.event_station is not None or self.mission.range_misses > 0
+            if not (fresh('brake') and fresh('gear') and fresh('global')
+                    and 0 <= age-self.feedback_time <= .5):
+                self.gate.disarm('STALE_START_FEEDBACK')
+                self.set_e4_state('STOPPING')
+            elif self.brake > self.cfg['brake_release_max'] or self.speed < 0.:
+                self.gate.disarm('START_BRAKE_OR_REVERSE_FEEDBACK')
+                self.set_e4_state('STOPPING')
+            elif self.speed > 0. or speed <= 0. or blocked or not (manual or observed):
+                self.set_e4_state('DRIVING')
+            elif age - self.phase_at >= 4.:
+                self.start_marker('NO_MOTION_AFTER_START', elapsed_s=age-self.phase_at,
+                                  last_start_throttle=self.last_start_throttle)
+                self.gate.disarm('NO_MOTION_AFTER_START')
+                self.set_e4_state('STOPPING')
         state=self.e4_state
         self.global_command(state!='DISABLING')
         throttle=0.;brake=float(self.cfg['shift_brake'])
@@ -385,9 +417,13 @@ class Adapter(Node):
                         brake = 0.
         elif state == 'RELEASING_BRAKE':
             brake = 0.
-        elif state=='DRIVING':
+        elif state in ('STARTING','DRIVING'):
             throttle=min(self.cfg['max_throttle'],max(0.,self.cfg['speed_kp']*(speed-self.speed))) if speed>0 else 0.
             brake=self.cfg['stop_brake'] if speed<=0 or self.speed>speed+.1 else 0.
+            if state == 'STARTING':
+                trigger = min(self.cfg['startup_trigger_limit'], .30 * (age-self.phase_at))
+                throttle = .21 + .60 * max(0., trigger)
+                self.last_start_throttle = throttle
             if brake>0:throttle=0.
             if speed>0:
                 self.pubs['steering'].publish(SteerCmd(angular_position=front_to_steering_wheel(steering),angular_velocity_limit=1.))

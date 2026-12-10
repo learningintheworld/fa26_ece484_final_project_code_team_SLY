@@ -61,7 +61,7 @@ class LaneNode(Node):
         self.detector = LaneDetector(self.config, load_mask=self.load_mask)
         self.declare_parameter("control_config", str(default.parent/self.default_control) if self.default_control else "")
         control_file = self.get_parameter("control_config").value
-        control_cfg = load_control_config(control_file) if control_file else {}
+        control_cfg = load_control_config(control_file, legacy=not self.path_only) if control_file else {}
         if control_cfg.get("controller", "image_servo") not in ("pure_pursuit", "image_servo"):
             raise ValueError("Unknown controller")
         self.metric_control = control_cfg.get("controller") == "pure_pursuit"

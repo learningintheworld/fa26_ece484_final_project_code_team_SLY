@@ -33,6 +33,8 @@ bash scripts/e4.sh build
 
 首次挂入前进挡后，操作员窗口显示“等待两条制动释放回报”，此时油门为零。起步中止时窗口显示原因，详见本次 `events.jsonl` 的 `BRAKE_RELEASE_ABORTED`。GEM07 暂用释放阈值 `brake_release_max: 0.02`，需用现场松刹车回报复核。
 
+模块化 GEM07 的直道和键盘请求上限为 `2.0 m/s`。首次起步确认制动释放后，以 `0.21 + 0.60 × 等效扳机行程` 渐增油门，约 2 秒达到 `0.57`。有效车速转正即交回速度控制，行驶油门上限 `0.50`。持续静止满 4 秒显示 `NO_MOTION_AFTER_START` 并请求停车。此配置需在 GEM07 现场验证。
+
 窗口失焦会撤权。结束自驾按 **U**，确认车速为零、空挡且 PACMod 失能。人工驾驶结束由驾驶员停车。在 record 窗口按 **Ctrl+C**，等录包显示 `Finalized` 后再拷贝。
 
 ## 场地巡线（四终端）
@@ -42,9 +44,11 @@ bash scripts/e4.sh build
 ```bash
 bash scripts/e4.sh devices
 bash scripts/e4.sh stack --model night --device cuda-private --field-outer left
-bash scripts/e4.sh record fusion
+bash scripts/e4.sh record fusion --add /pacmod/accel_rpt
 bash scripts/e4.sh operator
 ```
+
+第三个终端可按需开启。附加的 `/pacmod/accel_rpt` 记录 PACMod 油门回报，可与油门命令、挡位、制动和车速按时间对照。
 
 可选的第 5 个终端用来同时查看两幅前视相机叠加画面。先启动 `stack` 或 `perception`，再打开查看器，最后回到操作员窗口按 **E**。驾驶时点击查看器会使操作员窗口失焦并撤权。
 

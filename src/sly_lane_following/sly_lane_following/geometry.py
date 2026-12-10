@@ -10,13 +10,13 @@ import numpy as np
 import yaml
 
 
-def load_control_config(path):
+def load_control_config(path, *, legacy=False):
     """Resolve a vehicle profile relative to the steering config, once at startup."""
     path = Path(path)
     cfg = yaml.safe_load(path.read_text())
     if 'speed_limit_profile' in cfg:
         vehicle = yaml.safe_load((path.parent / cfg['speed_limit_profile']).read_text())
-        limit = vehicle['max_speed']
+        limit = vehicle.get('legacy_max_speed', vehicle['max_speed']) if legacy else vehicle['max_speed']
         if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit) or limit < 0:
             raise ValueError('INVALID_VEHICLE_SPEED_LIMIT')
         cfg['request_speed_limit_m_s'] = limit

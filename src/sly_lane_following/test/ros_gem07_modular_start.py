@@ -68,8 +68,12 @@ def main(case):
         for name in ('ready','alive'):
             senders['/sly/session/'+name].publish(h)
         effective = bus['enabled'] and bus['gear']==3 and bus['brake']<=.01
-        threshold = .2 if case == 'static' else .01
-        measured = .1 if effective and bus['throttle']>threshold else 0.
+        threshold = .565 if case == 'static' else .01
+        if effective and bus['throttle'] > threshold:
+            bus['rolling'] = True
+        if not effective or not bus['throttle']:
+            bus['rolling'] = False
+        measured = .1 if bus.get('rolling') else 0.
         for topic, msg in (
             ('global', GlobalRpt(header=h, enabled=bus['enabled'])),
             ('shift', SystemRptInt(header=h, output=bus['gear'])),
@@ -123,9 +127,10 @@ def main(case):
         milestones = [e['event'] for e in events]
         ordered = ['BRAKE_RELEASE_REQUESTED','BRAKE_RELEASE_CONFIRMED','THROTTLE_PUBLISHED','NONZERO_SPEED_FEEDBACK']
         assert [name for name in milestones if name in ordered] == ordered
-        assert 0 < bus['max_throttle'] <= .24+1e-6
+        assert 0 < bus['max_throttle'] <= .57+1e-6
         if case == 'static':
-            assert bus['max_throttle'] > .2
+            assert bus['max_throttle'] > .565
+            until(lambda:state.get('e4_state')=='DRIVING' and bus['throttle'] <= .5)
         keys.add('D')
         until(lambda:state.get('command_source')=='KEYBOARD_STEERING' and float(state['steering'])<0.)
         keys.clear()

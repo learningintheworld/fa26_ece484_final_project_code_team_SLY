@@ -9,6 +9,7 @@ from .m4_mission import HighbayMission, Lane, LaneStartWindow, MAX_AGE
 
 @dataclass
 class ObservedLane(Lane):
+    speed_ceiling = 2.0
     measured_near_path: tuple = ()
     current_paint: bool = False
     stamp_ns: int = 0
@@ -74,6 +75,8 @@ def decode_auto_frame(payload, max_speed, max_steering):
 
 class Gem07Mission(HighbayMission):
     """Reuse traffic/recovery algorithms; the operator lease is independent of vision."""
+    speed_ceiling = 2.0
+
     def __init__(self, *args, stop_sign=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.stop_sign = stop_sign

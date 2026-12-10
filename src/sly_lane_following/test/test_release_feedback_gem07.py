@@ -34,6 +34,8 @@ class Rig:
         self.gate = CommandGate()
         self.gate.enabled = True
         self.override = False
+        self.selection = NS(source='KEYBOARD')
+        self.mission = NS(state='WAIT_LANE', lane=None, event_station=None, range_misses=0)
         self.release_failure = ''
         self.e4_state = 'SHIFTING'
         self.phase_at = self.age_clock()-.1
@@ -77,7 +79,7 @@ def test_release_sequence():
             assert rig.sent['accel'].command == 0.
     rig.tick(.4,0.)
     rig.tick(.4,0.)
-    assert rig.sent['accel'].command == pytest.approx(.24)
+    assert rig.sent['accel'].command == pytest.approx(.21)
     assert rig.events.index('BRAKE_RELEASE_CONFIRMED') < rig.events.index('THROTTLE_PUBLISHED')
 
 
@@ -99,3 +101,42 @@ def test_aborted_release(reason):
     assert rig.sent['accel'].command == 0.
     assert 'BRAKE_RELEASE_ABORTED' in rig.events
     assert reason in release_notice(rig.e4_state, rig.release_failure)
+
+
+def test_first_pullaway_cap_handoff_and_no_retry():
+    rig = Rig()
+    rig.tick(2., 0.)
+    for _ in range(2):
+        rig.ns += 10_000_000
+        rig.feedback(rig.ns, 0.)
+    rig.tick(2., 0.)
+    assert rig.sent['accel'].command == pytest.approx(.21)
+    for dt, acceleration in [(1., .39), (1., .57), (.5, .57)]:
+        rig.ns += int(dt * 1e9)
+        rig.feedback_time = rig.now()
+        rig.report_times.update(dict.fromkeys(('brake', 'global', 'gear'), rig.now()))
+        rig.tick(2., 0.)
+        assert rig.sent['accel'].command == pytest.approx(acceleration)
+    rig.speed = .03
+    rig.tick(2., 0.)
+    assert rig.e4_state == 'DRIVING' and rig.sent['accel'].command == .5
+    rig.speed = 0.
+    rig.tick(2., 0.)
+    assert rig.sent['accel'].command == .5
+    rig.tick(0., 0.)
+    assert rig.sent['accel'].command == 0.
+
+
+def test_no_motion_expires_with_fresh_reports():
+    rig = Rig()
+    rig.tick(2., 0.)
+    for _ in range(2):
+        rig.ns += 10_000_000
+        rig.feedback(rig.ns, 0.)
+    rig.tick(2., 0.)
+    rig.ns += 4_000_000_000
+    rig.feedback_time = rig.now()
+    rig.report_times.update(dict.fromkeys(('brake', 'global', 'gear'), rig.now()))
+    rig.tick(2., 0.)
+    assert not rig.gate.enabled and rig.gate.reason == 'NO_MOTION_AFTER_START'
+    assert rig.sent['accel'].command == 0. and rig.sent['brake'].command > 0.

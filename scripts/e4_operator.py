@@ -176,6 +176,8 @@ def release_notice(phase, failure):
         }
         detail = f'{reasons[failure]} ({failure})' if failure in reasons else failure
         return '起步已中止 · ' + detail
+    if phase == 'STARTING':
+        return '首次起步补偿中，正在等待有效车速'
     if phase == 'RELEASING_BRAKE':
         return '等待两条制动释放回报，油门保持为零'
     return ''
