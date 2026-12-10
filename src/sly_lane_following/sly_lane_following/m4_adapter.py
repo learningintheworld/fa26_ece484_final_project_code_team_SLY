@@ -762,6 +762,8 @@ class HighbayAdapter(Adapter):
         values.update(lidar_mode=m.lidar_mode, stop_range_wait=m.range_wait, event_station_m=m.event_station, dry_run=self.dry,
                       hold_duration_s=m.hold_duration,observed_zero_speed_mps=m.stop_zero_speed,
                       zero_speed_tolerance_mps=m.zero_speed_tolerance)
+        if self.modular_stack and self.diagnostics:
+            values.update(self.cruise_diagnostics)
         if self.diagnostics:
             now=self.now()
             for name,timing in self.source_timing.items():

@@ -34,8 +34,11 @@ class Rig:
         self.gate = CommandGate()
         self.gate.enabled = True
         self.override = False
+        from sly_lane_following.gem07_cruise import CruiseControl
+        self.cruise, self.cruise_diagnostics = CruiseControl(), {}
+        self.get_logger = lambda: NS(info=lambda message: None)
         self.selection = NS(source='KEYBOARD')
-        self.mission = NS(state='WAIT_LANE', lane=None, event_station=None, range_misses=0)
+        self.mission = NS(state='WAIT_LANE', lane=None, event_station=None, range_misses=0, range_wait=False)
         self.release_failure = ''
         self.e4_state = 'SHIFTING'
         self.phase_at = self.age_clock()-.1
@@ -117,6 +120,7 @@ def test_first_pullaway_cap_handoff_and_no_retry():
         rig.report_times.update(dict.fromkeys(('brake', 'global', 'gear'), rig.now()))
         rig.tick(2., 0.)
         assert rig.sent['accel'].command == pytest.approx(acceleration)
+    rig.cruise.observe_speed(rig.ns, .03, True)
     rig.speed = .03
     rig.tick(2., 0.)
     assert rig.e4_state == 'DRIVING' and rig.sent['accel'].command == .5

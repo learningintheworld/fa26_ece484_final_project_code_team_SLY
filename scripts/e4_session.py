@@ -186,6 +186,8 @@ class Session(Node):
         self.log_event('STARTUP_EVENT', detail)
 
     def on_rosout(self, msg):
+        if msg.name == 'sly_platform_adapter' and msg.msg.startswith('GEM07 longitudinal: '):
+            self.log_event('LONGITUDINAL_STATE', msg.msg.removeprefix('GEM07 longitudinal: '))
         if ('no buffer space available' in msg.msg.lower() and
                 ('can' in msg.name.lower() or 'can' in msg.msg.lower()) and
                 time.monotonic()-self.last_can_warning >= 5.):

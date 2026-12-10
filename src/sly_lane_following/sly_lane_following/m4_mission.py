@@ -20,6 +20,7 @@ def wrap(angle):
 
 @dataclass
 class Lane:
+    steering_ceiling = .6
     speed_ceiling = 1.0
     stamp: float
     speed: float
@@ -34,7 +35,7 @@ class Lane:
     def error(self):
         if not all(math.isfinite(v) for v in (self.speed, self.steer, self.stamp)):
             return 'INVALID_LANE_COMMAND'
-        if self.speed < 0 or self.speed > self.speed_ceiling + .001 or abs(self.steer) > .6:
+        if self.speed < 0 or self.speed > self.speed_ceiling + .001 or abs(self.steer) > self.steering_ceiling:
             return 'INVALID_LANE_COMMAND'
         if self.speed > 0:
             if self.metric != 'MODEL_GROUND_PROJECTION' or len(self.path) < 2:

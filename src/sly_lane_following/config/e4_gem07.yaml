@@ -2,10 +2,11 @@
 vehicle_id: GEM07
 hardware_verified: true
 max_speed: 2.0
+legacy_max_front_steering: 0.44
 legacy_max_speed: 0.4  # Older combined-node sessions.
 startup_trigger_limit: 0.60  # Normalized joystick equivalent, first pull-away only.
-max_front_steering: 0.44
-keyboard_front_steering: 0.25  # radians, front wheels
+max_front_steering: 0.6108652381980153  # radians(35), autonomous and keyboard
+steering_wheel_rate: 4.0  # PACMod shaft rad/s
 deadman_button: 4
 stop_brake: 0.7
 shift_brake: 0.7

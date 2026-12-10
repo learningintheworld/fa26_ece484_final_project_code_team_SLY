@@ -19,6 +19,8 @@ def load_control_config(path, *, legacy=False):
         limit = vehicle.get('legacy_max_speed', vehicle['max_speed']) if legacy else vehicle['max_speed']
         if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit) or limit < 0:
             raise ValueError('INVALID_VEHICLE_SPEED_LIMIT')
+        if not legacy:
+            cfg['max_steering'] = vehicle['max_front_steering']
         cfg['request_speed_limit_m_s'] = limit
         # The legacy single-boundary travel estimate uses the usable cruise speed.
         cfg.setdefault('single_speed_bound', min(limit, cfg['speed']))

@@ -10,15 +10,18 @@ git pull --ff-only
 bash scripts/e4.sh build
 ```
 
-## 快速测试与录包
+## 场地巡线（四终端）
 
-在仓库根目录任选一条。快速脚本使用通用巡线、night 模型和私有 CUDA 环境，自动开启 fusion 录包。
+每个终端先执行 `cd ~/sly_public`，再按下表顺序启动。从有标线的直道出发，先观察巡航是否顿挫，再沿同一条车道入弯观察转向。按车辆起步朝向选外圈侧，外圈在左用 `left`，在右换成 `right`。
 
-| 目的 | 命令 |
+| 终端 | 执行命令 |
 |---|---|
-| 有标线直道自主起步 | `bash scripts/e4_quick_test.sh` |
-| 巡线并按 STOP 牌停车 | `bash scripts/e4_quick_test.sh --stop-sign` |
-| 方向盘和踏板人工跑圈，同时采集 SLY 感知 | `bash scripts/e4_quick_test.sh record-lap` |
+| 1 · 设备 | `bash scripts/e4.sh devices` |
+| 2 · 自主巡线与诊断 | `bash scripts/e4.sh stack --model night --device cuda-private --field-outer left --diagnostics` |
+| 3 · 独立录包，按需启动 | `bash scripts/e4.sh record fusion --add /pacmod/accel_rpt` |
+| 4 · 操作员窗口 | `bash scripts/e4.sh operator` |
+
+要记录起步，请在按 **E** 前启动终端 3。录包包含油刹命令和回报、车速、转向命令与回报、车道路径和原图。只测巡航与转向时使用上表原命令。若本轮还要遇 STOP 牌停车，在启动终端 2 时追加 `--stop-sign`。
 
 自动模式下，车辆静止、空挡、前方可通行时，聚焦“GEM07 · 操作员”窗口。显示 `AWAIT_OPERATOR` 后按一次 **E**。等待有效中心线时保持窗口焦点；有许可且路径稳定后自动起步。
 
@@ -31,24 +34,13 @@ bash scripts/e4.sh build
 
 断图后松开 **W**，车辆停车等待。原许可有效时，20 秒内重新确认本车道可自动交回。显示 `WAIT_REAUTHORIZE` 时，确认车道、停稳后再按 **E**。
 
-首次挂入前进挡后，操作员窗口显示“等待两条制动释放回报”，此时油门为零。起步中止时窗口显示原因，详见本次 `events.jsonl` 的 `BRAKE_RELEASE_ABORTED`。GEM07 暂用释放阈值 `brake_release_max: 0.02`，需用现场松刹车回报复核。
-
-模块化 GEM07 的直道和键盘请求上限为 `2.0 m/s`。首次起步确认制动释放后，以 `0.21 + 0.60 × 等效扳机行程` 渐增油门，约 2 秒达到 `0.57`。有效车速转正即交回速度控制，行驶油门上限 `0.50`。持续静止满 4 秒显示 `NO_MOTION_AFTER_START` 并请求停车。此配置需在 GEM07 现场验证。
+| 项目 | 本次 GEM07 配置 |
+|---|---|
+| 起步 | 前进挡确认且收到两条低制动回报后开始给油，首条油门 0.21。首次测到移动后切换到巡航。 |
+| 直道巡航 | 目标上限 2.0 m/s，行驶油门上限 0.50。短暂超速先收油，持续超速或目标明显下降时按误差制动。松刹后连续两条新制动回报 ≤0.02 才逐渐给油。 |
+| 弯道转向 | 自主及键盘 A/D 的前轮角上限均为 ±35°，前轮请求变化率上限 0.6 rad/s，PACMod 方向盘速度上限 4.0 rad/s。 |
 
 窗口失焦会撤权。结束自驾按 **U**，确认车速为零、空挡且 PACMod 失能。人工驾驶结束由驾驶员停车。在 record 窗口按 **Ctrl+C**，等录包显示 `Finalized` 后再拷贝。
-
-## 场地巡线（四终端）
-
-测试圆环右转交接时使用以下四个终端，各终端先 `cd ~/sly_public`。示例按 12 月 3 日起步方向选择左侧外圈。
-
-```bash
-bash scripts/e4.sh devices
-bash scripts/e4.sh stack --model night --device cuda-private --field-outer left
-bash scripts/e4.sh record fusion --add /pacmod/accel_rpt
-bash scripts/e4.sh operator
-```
-
-第三个终端可按需开启。附加的 `/pacmod/accel_rpt` 记录 PACMod 油门回报，可与油门命令、挡位、制动和车速按时间对照。
 
 可选的第 5 个终端用来同时查看两幅前视相机叠加画面。先启动 `stack` 或 `perception`，再打开查看器，最后回到操作员窗口按 **E**。驾驶时点击查看器会使操作员窗口失焦并撤权。
 
@@ -71,6 +63,16 @@ bash scripts/e4.sh view-all
 | `bash scripts/e4.sh diagnose-session --device cuda-private --model night` | 检查车上私有 GPU 环境 |
 | `bash scripts/e4.sh repair-gpu` | 安装或修复当前用户的 GPU 环境 |
 | `bash scripts/e4.sh perception --model night --device cpu` | CPU 纯感知观察 |
+
+## 可选的快速脚本
+
+在仓库根目录任选一条。快速脚本使用通用巡线、night 模型和私有 CUDA 环境，自动开启 fusion 录包。
+
+| 目的 | 命令 |
+|---|---|
+| 有标线直道自主起步 | `bash scripts/e4_quick_test.sh` |
+| 巡线并按 STOP 牌停车 | `bash scripts/e4_quick_test.sh --stop-sign` |
+| 方向盘和踏板人工跑圈，同时采集 SLY 感知 | `bash scripts/e4_quick_test.sh record-lap` |
 
 ## 清除 `MANUAL_OVERRIDE`
 
@@ -101,4 +103,5 @@ ros2 topic echo /pacmod/global_rpt --once
 | 自动测试及起步事件 | `~/sly_public/results/e4/auto_*/`，其中 `gem07_*/events.jsonl` 记录起步各阶段 |
 | 方向盘人工采集 | `~/sly_public/results/e4/manual_*/` |
 | 快速脚本的录包 | 本次目录下的 `record_fusion_*/bag/` |
+| 四终端模式的会话日志 | `~/sly_public/results/e4/gem07_*/events.jsonl` 和启用诊断时的 `diagnostics.jsonl` |
 | 单独启动的 fusion 录包 | `~/sly_public/results/e4/record_fusion_*/bag/` |

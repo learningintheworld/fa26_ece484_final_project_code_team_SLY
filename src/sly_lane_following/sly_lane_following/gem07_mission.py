@@ -46,6 +46,7 @@ def decode_auto_frame(payload, max_speed, max_steering):
         raise ValueError('AUTO_FRAME_HEADER')
     lane = ObservedLane(stamp*1e-9, speed, steer, data['vision'], data['metric'],
                 data['mode'], tuple(map(tuple, path)), data['epoch'])
+    lane.steering_ceiling = max_steering
     if data['valid'] != (speed > 0 and not lane.error()):
         raise ValueError('INCONSISTENT_AUTO_FRAME')
     lane.stamp_ns = stamp

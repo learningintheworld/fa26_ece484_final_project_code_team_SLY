@@ -49,9 +49,10 @@ def test_stale_or_straight_history_cannot_initialize_turn(side):
 def test_gem07_auto_steering_limit_agrees_at_both_interfaces(sign):
     config=Path(__file__).resolve().parents[1]/'config'
     vehicle=yaml.safe_load((config/'e4_gem07.yaml').read_text())
-    visual=yaml.safe_load((config/'e4_pure_pursuit.yaml').read_text())
+    from sly_lane_following.geometry import load_control_config
+    visual=load_control_config(config/'e4_pure_pursuit.yaml')
     limit=vehicle['max_front_steering']
-    assert visual['max_steering']==limit and vehicle['keyboard_front_steering'] < limit
+    assert visual['max_steering']==limit==math.radians(35)
     assert 22.8 < math.degrees(limit) <= 35
     msg=dict(frame_id='sly_rear_axle_ground', stamp_ns=1, valid=True, vision='OK',
              metric='MODEL_GROUND_PROJECTION', mode='dual', epoch='1', speed=.2,

@@ -12,6 +12,7 @@ from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Joy
 from std_srvs.srv import SetBool
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
+from .gem07_cruise import CruiseControl
 from .control import CommandGate, front_to_steering_wheel
 
 
@@ -72,6 +73,8 @@ class Adapter(Node):
                 self.release_after_ns = None
                 self.release_last_ns = 0
                 self.release_count = 0
+                self.cruise = CruiseControl()
+                self.cruise_diagnostics = {}
                 self.release_failure = ''
                 self.attempt = 0
                 self.start_markers = set()
@@ -83,11 +86,15 @@ class Adapter(Node):
             if path:self.cfg=yaml.safe_load(Path(path).read_text())
             if not self.modular_stack and 'legacy_max_speed' in self.cfg:
                 self.cfg['max_speed'] = self.cfg['legacy_max_speed']
+                self.cfg['max_front_steering'] = self.cfg.get('legacy_max_front_steering', self.cfg['max_front_steering'])
             self.gate.max_speed=float(self.cfg.get('max_speed',.2))
             self.gate.max_steering=float(self.cfg.get('max_front_steering',.25))
             if mission_adapter and not self.dry and self.cfg.get('vehicle_id')!='GEM07':
                 raise ValueError('Active e4 traffic control requires the GEM07 profile')
             if self.modular_stack and not self.dry:
+                rate = self.cfg.get('steering_wheel_rate', 1.)
+                if type(rate) not in (float, int) or not 0 < rate <= 4.:
+                    raise ValueError('Invalid GEM07 steering wheel rate')
                 self.terminal_limit = self.gate.max_speed
                 trigger = self.cfg.get('startup_trigger_limit', 0.)
                 if type(trigger) not in (int, float) or not 0 <= trigger <= .60:
@@ -190,6 +197,9 @@ class Adapter(Node):
     def on_speed(self,m):
         self.speed=float(m.vehicle_speed)
         self.feedback_time=self.feedback_receipt(m) if m.vehicle_speed_valid and math.isfinite(self.speed) else -math.inf
+        if self.modular_stack:
+            stamp = m.header.stamp.sec*10**9 + m.header.stamp.nanosec
+            self.cruise.observe_speed(stamp, self.speed, math.isfinite(self.feedback_time))
         if (self.modular_stack and self.feedback_time != -math.inf and self.gate.enabled
                 and 'THROTTLE_PUBLISHED' in self.start_markers and abs(self.speed) > 0.):
             self.start_marker('NONZERO_SPEED_FEEDBACK')
@@ -210,6 +220,10 @@ class Adapter(Node):
                     self.release_last_ns = stamp
                     low = 0 <= m.output <= self.cfg['brake_release_max']
                     self.release_count = self.release_count + 1 if low and self.feedback_receipt(m) != -math.inf else 0
+        if self.modular_stack and key == 'brake':
+            stamp = m.header.stamp.sec*10**9 + m.header.stamp.nanosec
+            self.cruise.observe_brake(stamp, m.output, math.isfinite(self.feedback_receipt(m)),
+                                      self.cfg['brake_release_max'])
         if not math.isfinite(m.output):
             self.report_times[key] = -math.inf
             return
@@ -312,6 +326,9 @@ class Adapter(Node):
     def set_e4_state(self,state):
         self.e4_state=state;self.phase_at=self.age_clock()
         if self.modular_stack:
+            if state == 'ENABLING':
+                self.cruise = CruiseControl()
+                self.cruise_diagnostics.clear()
             self.start_marker('PHASE_' + state)
 
     def abort_brake_release(self, reason):
@@ -395,6 +412,12 @@ class Adapter(Node):
                 self.gate.disarm('NO_MOTION_AFTER_START')
                 self.set_e4_state('STOPPING')
         state=self.e4_state
+        normal_cruise = (self.modular_stack and state == 'DRIVING' and speed > 0
+                         and self.mission.event_station is None and self.mission.range_misses == 0
+                         and not self.mission.range_wait
+                         and (self.mission.state == 'LANE_TRACK' or
+                              self.selection.source in ('KEYBOARD', 'KEYBOARD_STEERING')
+                              and self.mission.state in ('WAIT_LANE', 'WAIT_LANE_RECOVERY', 'WAIT_REAUTHORIZE')))
         self.global_command(state!='DISABLING')
         throttle=0.;brake=float(self.cfg['shift_brake'])
         if state=='ENABLING':
@@ -424,9 +447,26 @@ class Adapter(Node):
                 trigger = min(self.cfg['startup_trigger_limit'], .30 * (age-self.phase_at))
                 throttle = .21 + .60 * max(0., trigger)
                 self.last_start_throttle = throttle
+            if normal_cruise:
+                feedback_fresh = 0 <= age-self.feedback_time <= .5 and fresh('brake')
+                throttle, brake = self.cruise.command(
+                    age, self.get_clock().now().nanoseconds, speed, self.speed, self.brake,
+                    feedback_fresh, self.cfg)
+                if self.cruise.reason in ('CRUISE_RELEASE_TIMEOUT', 'STALE_CRUISE_FEEDBACK'):
+                    self.gate.disarm(self.cruise.reason)
+                    self.set_e4_state('STOPPING')
+            elif self.modular_stack and state == 'DRIVING' and throttle > 0 and self.cruise.release_required:
+                # A change of command source cannot bypass an outstanding release.
+                if not self.cruise.release_confirmed(age, self.get_clock().now().nanoseconds,
+                                                     self.brake, self.cfg['brake_release_max']):
+                    throttle = 0.
+                    if self.cruise.reason == 'CRUISE_RELEASE_TIMEOUT':
+                        self.gate.disarm(self.cruise.reason)
+                        self.set_e4_state('STOPPING')
+                        brake = self.cfg['stop_brake']
             if brake>0:throttle=0.
-            if speed>0:
-                self.pubs['steering'].publish(SteerCmd(angular_position=front_to_steering_wheel(steering),angular_velocity_limit=1.))
+            if speed>0 and self.e4_state != 'STOPPING':
+                self.pubs['steering'].publish(SteerCmd(angular_position=front_to_steering_wheel(steering),angular_velocity_limit=self.cfg.get('steering_wheel_rate', 1.) if self.modular_stack else 1.))
         elif state=='STOPPING':
             brake=self.cfg['stop_brake']
             if stationary:self.set_e4_state('NEUTRAL')
@@ -440,6 +480,24 @@ class Adapter(Node):
                 self.ever_armed=False;self.set_e4_state('IDLE')
         self.pubs['accel'].publish(FloatCmd(command=float(throttle)))
         self.pubs['brake'].publish(FloatCmd(command=float(brake)))
+        if self.modular_stack:
+            if not normal_cruise:
+                # Pull-away has its own release sequence.
+                reason = self.e4_state
+                if state == self.e4_state == 'DRIVING':
+                    reason = self.mission.state if speed > 0 else 'ACTIVE_STOP'
+                    if self.cruise.release_required and speed > 0 and brake == 0:
+                        reason = 'WAIT_CRUISE_BRAKE_RELEASE'
+                self.cruise.bypass(reason, throttle, brake if state == 'DRIVING' else 0.)
+            if brake == 0 and state == 'DRIVING':
+                self.cruise.released_command_published(self.get_clock().now().nanoseconds, age)
+            old = self.cruise_diagnostics.get('cruise_reason')
+            self.cruise_diagnostics = dict(cruise_reason=self.cruise.reason,
+                cruise_raw_speed=self.speed, cruise_filtered_speed=self.cruise.filtered_speed,
+                cruise_target_speed=speed, cruise_release_reports=self.cruise.low_reports,
+                throttle_command=throttle, brake_command=brake)
+            if old != self.cruise.reason:
+                self.get_logger().info(f'GEM07 longitudinal: {self.cruise.reason}')
         if self.e4_state == 'RELEASING_BRAKE' and self.release_after_ns is None:
             self.release_after_ns = self.get_clock().now().nanoseconds
             self.start_marker('BRAKE_RELEASE_REQUESTED', threshold=self.cfg['brake_release_max'])
