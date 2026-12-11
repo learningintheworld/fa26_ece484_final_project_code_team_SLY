@@ -67,7 +67,9 @@ def test_e4_cruise_obeys_vehicle_limit_before_turn_and_single_side_reductions():
     cfg = load_control_config(Path(__file__).parents[1]/'config/e4_pure_pursuit.yaml')
     assert cfg['speed'] == 2.0
     limit = cfg['request_speed_limit_m_s']
-    assert limit == 0.4
+    vehicle = yaml.safe_load((Path(__file__).parents[1]/'config/e4_gem07.yaml').read_text())
+    assert limit == vehicle['max_speed'] == 2.0
+    assert vehicle['legacy_max_speed'] == 0.4
     class Side:
         def compute(self, result, stamp, camera):
             return np.array([[4., .3], [6., .3]]), dict(observation_mode='single_right')

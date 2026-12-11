@@ -1,4 +1,5 @@
 """Local GEM07 key events. Only the vehicle adapter can publish PACMod commands."""
+import math
 import os
 import signal
 import socket
@@ -15,6 +16,7 @@ class OperatorClient:
         self.pending = False
         self.resume_pending = False
         self.braked = False
+        self.clearing = False
         self.since = 0.
         self.message = '未许可。请在驾驶位确认后按 E。'
 
@@ -26,7 +28,7 @@ class OperatorClient:
                 pass
             self.peer.close()
         self.peer = None
-        self.braked = self.pending = self.resume_pending = False
+        self.braked = self.pending = self.resume_pending = self.clearing = False
         self.message = message
 
     def send(self, action):
@@ -37,12 +39,23 @@ class OperatorClient:
         except OSError:
             self.withdraw('许可连接中断。核对 stack 状态后再按 E。')
 
+    def clear_override(self):
+        if self.peer is not None:
+            self.message = '请先按 U 撤权并等车辆停稳、空挡、失能'
+            return
+        self.connect('CLEAR_OVERRIDE')
+
     def enable(self):
+        if self.clearing:
+            return
         if self.peer is not None:
             if not self.pending and not self.resume_pending:
                 self.resume_pending = True
                 self.send('RESUME')
             return
+        self.connect('START')
+
+    def connect(self, action):
         self.peer = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.peer.setblocking(False)
         try:
@@ -52,8 +65,9 @@ class OperatorClient:
             return
         self.since = time.monotonic()
         self.pending = True
-        self.message = '正在请求许可'
-        self.send('START')
+        self.clearing = action == 'CLEAR_OVERRIDE'
+        self.message = '正在请求清除接管' if self.clearing else '正在请求许可'
+        self.send(action)
 
     def brake(self):
         if self.pending:
@@ -74,6 +88,12 @@ class OperatorClient:
         except OSError:
             reply = b''
         if reply is not None:
+            if self.clearing:
+                self.peer.close()
+                self.peer = None
+                self.pending = self.clearing = False
+                self.message = reply.decode(errors='replace') or '清除连接已关闭'
+                return
             if self.pending and reply.startswith(b'OK '):
                 self.pending = False
                 self.message = '许可已接受'
@@ -107,11 +127,12 @@ def make_window(client, read_status):
             self.setFocusPolicy(QtCore.Qt.StrongFocus)
             layout = QtWidgets.QVBoxLayout(self)
             layout.addWidget(QtWidgets.QLabel('E 许可 / 恢复　 U 停车撤权　 S 保持制动'))
-            layout.addWidget(QtWidgets.QLabel('W 前进　 A / D 临时转向　 松开交回当前有效路径'))
+            layout.addWidget(QtWidgets.QLabel('按 W 时 A/D 增减转角，松 A/D 保持；松开全部驾驶键交回自动'))
             self.status = QtWidgets.QLabel()
             self.status.setWordWrap(True)
             layout.addWidget(self.status)
-            self.resize(560, 165)
+            layout.addWidget(QtWidgets.QLabel('C 清除接管 · 先停稳、空挡、失能、拉驻车制动，结束人工输入'))
+            self.resize(620, 210)
             self.timer = QtCore.QTimer(self)
             self.timer.timeout.connect(self.update_operator)
             self.timer.start(65)
@@ -140,14 +161,16 @@ def make_window(client, read_status):
             if event.key() == QtCore.Qt.Key_C and event.modifiers() & QtCore.Qt.ControlModifier:
                 self.close()
                 return
-            if key not in ('W','A','S','D','E','U') or key in self.keys:
+            if key not in ('W','A','S','D','E','U','C') or key in self.keys:
                 return
             self.keys.add(key)
             if key == 'U':
                 self.release_control('已请求停车撤权。请观察空挡和失能回报。')
+            elif key == 'C' and self.keys == {'C'}:
+                client.clear_override()
             elif key == 'S':
                 client.brake()
-            elif key == 'E' and not self.keys.intersection('WASD'):
+            elif key == 'E' and self.keys == {'E'}:
                 client.enable()
             elif key in 'WAD' and not client.pending:
                 client.tick(self.keys)
@@ -237,7 +260,15 @@ def main():
         notice = release_notice(status.get('e4_state'), status.get('brake_release_failure'))
         if notice:
             line += '\n' + notice
-        return line + '\n' + vision + ' · ' + traffic
+        detail = ' · '.join(status.get(k, '') for k in ('curve_entry_status','override_clear_status') if status.get(k))
+        if status.get('entry_target_rad') not in (None, '', 'None'):
+            try:
+                target = math.degrees(float(status['entry_target_rad']))
+                actual = math.degrees(float(status['entry_front_rad']))
+                detail += f' · 前轮目标 {target:+.1f}°，实测 {actual:+.1f}°'
+            except (ValueError, KeyError):
+                detail += ' · 等待有效轮角'
+        return line + '\n' + vision + ' · ' + traffic + ('\n' + detail if detail else '')
 
     client = OperatorClient()
     window = make_window(client, read_status)

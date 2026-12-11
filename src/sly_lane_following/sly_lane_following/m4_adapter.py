@@ -14,6 +14,7 @@ from std_msgs.msg import Header, String
 from rclpy.qos import QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 
 from .adapter import Adapter
+from .control import inside_entry_band
 from .m4_mission import FRONT, HighbayMission, Lane, LaneStartWindow
 
 
@@ -271,6 +272,7 @@ class HighbayAdapter(Adapter):
                             or self.mission.health(now)):
                         raise ValueError('TURN_REFERENCE_AUTHORITY')
                     turn.registered_reference(lane,paint,self.measured_path)
+                    lane.registered_prefix = True
                 elif lane.outer_stamp_ns:
                     turn.fused_turn(lane,paint,self.measured_path)
                     lane.turn_verified = True
@@ -288,6 +290,10 @@ class HighbayAdapter(Adapter):
                 lane.metric = 'NO_RELIABLE_SINGLE_BOUNDARY'
                 lane.current_paint = False
         self.remember_timing('lane', lane.stamp)
+        if (lane.entry_bands and abs(self.speed) < .05 and self.measured_front() is not None
+                and not Lane.aligned(lane)):
+            lane.curve_entry_verified = True
+            lane.curve_entry_crawl_mps = .2
         self.mission.observe_lane(lane, now, motion=self.measured_path, operator_free=self.operator_free_for_handback(),
                                   paint=paint)
         self.remember_path(lane)
@@ -568,6 +574,8 @@ class HighbayAdapter(Adapter):
         if local_start:
             self.begin_start_attempt()
         fault = self.physical_fault()
+        if self.clear_pending_ns is not None:
+            fault = 'CLEAR_PENDING'
         if not local_start:
             fault = 'USE_LOCAL_OPERATOR'
         elif self.dry:
@@ -603,6 +611,110 @@ class HighbayAdapter(Adapter):
         self.selection.handback = True
         return True, 'OPERATOR_RESUMED'
 
+    def clear_operator_override(self):
+        """One disabled-only pulse, using the existing local owner and global publisher."""
+        now = self.now()
+        if self.dry or not self.modular_stack:
+            return False, 'OBSERVE_ONLY'
+        if self.mission.armed or self.ever_armed or self.enabled_report or self.e4_state not in ('IDLE','RELEASED'):
+            return False, 'REQUIRE_DISARMED_DISABLED'
+        if self.competing():
+            return False, 'COMPETING_PUBLISHER'
+        if self.bus_fault:
+            return False, 'PACMOD_BUS_FAULT'
+        age = self.age_clock()
+        if (not 0 <= age-self.feedback_time <= .5 or not 0 <= now-self.alive_stamp <= .5
+                or any(not 0 <= age-self.report_times.get(k, -math.inf) <= .5
+                       for k in ('global','gear','brake','steering'))):
+            return False, 'STALE_FEEDBACK_OR_SESSION'
+        if not math.isfinite(self.speed) or abs(self.speed) >= .05 or self.gear != 2:
+            return False, 'REQUIRE_STATIONARY_NEUTRAL'
+        if self.clear_pending_ns is not None:
+            return False, 'CLEAR_PENDING'
+        if not self.override:
+            return True, '无接管锁存，仍未许可'
+        self.clear_pending_ns = self.get_clock().now().nanoseconds
+        self.global_command(False, clear=True)
+        self.override_clear_status = '等待新的失能、无接管回报'
+        self.start_marker('CLEAR_OVERRIDE_SENT')
+        return True, self.override_clear_status
+
+    def curve_launch(self, speed, steer, manual, blocked):
+        """Hold propulsion while the single actuator owner positions the wheels."""
+        m, lane = self.mission, self.mission.lane
+        active = self.e4_state in ('ENABLING','BRAKING','SHIFTING','REHOLDING','PRESTEERING','RELEASING_BRAKE','STARTING')
+        previous = self.entry_plan
+        self.entry_plan = None
+        if manual:
+            self.handback_stationary = abs(self.speed) < .05
+            if (self.e4_state == 'PRESTEERING' and 'W' in manual and not blocked
+                    and m.armed and speed > 0 and self.selection.source == 'KEYBOARD'
+                    and self.enabled_report and self.gear == 3 and self.brake > .5
+                    and abs(self.speed) < .05 and self.measured_front() is not None):
+                # The operator now owns both axes. Still require post-release brake reports.
+                self.presteer_first_ns = None
+                self.release_after_ns = None
+                self.release_last_ns = self.release_count = 0
+                self.set_e4_state('RELEASING_BRAKE')
+        elif abs(self.speed) >= .05:
+            self.handback_stationary = False
+        if self.e4_state == 'DRIVING' and not getattr(self, 'handback_stationary', False):
+            self.entry_status = ''
+            self.entry_latched = False
+            return speed, steer
+        if (not m.armed or manual or blocked or m.event_station is not None
+                or self.selection.source != 'AUTO' or speed <= 0 or lane is None):
+            self.entry_latched = False
+            if not active:
+                self.entry_epoch = None
+            return speed, steer
+        stationary = abs(self.speed) < .05
+        if previous and active and lane.epoch != self.entry_epoch:
+            self.entry_latched = False
+            return 0., 0.
+        actual = self.measured_front()
+        straight_ready = (Lane.aligned(lane) and (not lane.entry_bands or
+                          actual is not None and any(inside_entry_band(actual, band) for band in lane.entry_bands)))
+        if (not stationary or (straight_ready and not (previous and active))
+                or self.e4_state in ('STOPPING','NEUTRAL','DISABLING')):
+            self.entry_epoch = None
+            self.entry_latched = False
+            return speed, steer
+        if actual is None or not lane.entry_bands or not 0 <= self.now()-lane.stamp <= .5:
+            self.entry_status = '轮角反馈不可用' if actual is None else lane.entry_detail or '等待当前入弯证据'
+            self.entry_latched = False
+            return 0., 0.
+        from .lane_frame import choose_entry_angle
+        band, proposed = choose_entry_angle(lane.entry_bands, actual)
+        lo,hi = band
+        self.entry_plan, self.entry_epoch = band, lane.epoch
+        if not previous or not inside_entry_band(self.entry_target, band):
+            self.entry_target = proposed
+        if not inside_entry_band(actual, band):
+            self.entry_latched = True
+        if self.entry_latched:
+            if self.e4_state == 'RELEASING_BRAKE':
+                # A newer observation can narrow the entry band while the brakes release.
+                # Reapply the brake and verify it before moving the steering again.
+                self.rehold_stamp_ns = None
+                self.rehold_confirmed = False
+                self.set_e4_state('REHOLDING')
+            if self.e4_state == 'STARTING':
+                self.entry_status = '起步前轮角已离开可接入范围'
+                return 0., 0.
+            if self.e4_state == 'DRIVING':
+                if not (self.brake > .5 and self.enabled_report and self.gear == 3):
+                    return 0., 0.
+                self.presteer_count = 0
+                self.presteer_first_ns = None
+                self.presteer_due = 0.
+                self.set_e4_state('PRESTEERING')
+            self.entry_status = '先调轮角，保持制动，油门为零'
+            return 0., self.entry_target
+        self.entry_status = '轮角可接入'
+        self.selection.last_steer = actual
+        return min(speed,.2), actual
+
     def physical_fault(self):
         flags=self.flags()
         if flags['override']:
@@ -629,8 +741,11 @@ class HighbayAdapter(Adapter):
 
     def tick(self):
         m = self.mission
+        if self.clear_pending_ns is not None and not 0 <= self.get_clock().now().nanoseconds - self.clear_pending_ns <= 1_000_000_000:
+            self.clear_pending_ns = None
+            self.override_clear_status = '未确认清除，请查看当前接管和线控状态'
         if self.terminal_link:
-            withdrawn=(self.terminal_link.poll(self.arm_from_terminal, self.resume_operator) if self.modular_stack
+            withdrawn=(self.terminal_link.poll(self.arm_from_terminal, self.resume_operator, self.clear_operator_override) if self.modular_stack
                        else self.terminal_link.poll(self.arm_from_terminal))
             if withdrawn and m.armed:
                 if self.modular_stack:
@@ -653,8 +768,19 @@ class HighbayAdapter(Adapter):
         if self.modular_stack and m.confirm_identity(now, self.operator_free_for_handback() and not fault and not competing):
             self.get_logger().info(f'Lane identity reconfirmed from measured paint: {m.recovery_epoch}')
         speed, steering = m.tick(now)
+        if (self.modular_stack and speed > 0 and getattr(m.lane, 'registered_prefix', False)
+                and not m.prefix_has_room(now, self.measured_path)):
+            m.begin_lane_wait('TURN_PREFIX_STOPPING_MARGIN_OR_MOTION')
+            speed, steering = m.wait_output()
         if self.modular_stack and m.reason == 'LANE_IDENTITY_RECONFIRM_REQUIRED' and m.identity_reason:
             m.reason = m.identity_reason
+        if (self.modular_stack and m.state == 'WAIT_LANE_RECOVERY' and
+                m.can_follow_prefix(now, self.measured_path, self.operator_free_for_handback())):
+            # The current pursuit request ends on the re-observed incoming
+            # segment. Continue only on it while the full exit is reconfirmed.
+            speed = min(.1, m.lane.speed, m.terminal_limit)
+            steering = m.lane.steer
+            m.state, m.reason = 'CACHED_PATH', 'CURRENT_SHARED_TURN_PREFIX'
         if self.measured_path and m.armed and m.state=='WAIT_LANE_RECOVERY':
             can_continue = (m.handoff and not m.range_wait and m.event_station is None
                             and m.range_misses == 0
@@ -679,10 +805,17 @@ class HighbayAdapter(Adapter):
         if self.modular_stack:
             link = self.terminal_link
             traffic_blocked = bool(m.manual_blocker(self.now())) or m.state in ('STOP_HOLD','WAIT_STOP_RANGE')
-            speed, steering = self.selection.select(self.now(), m, (speed,steering), link.keys if link else (),
-                                                    bool(link and link.braked), traffic_blocked=traffic_blocked)
+            keys = link.keys if link else ()
+            speed, steering = self.selection.select(self.now(), m, (speed,steering), keys,
+                bool(link and link.braked), traffic_blocked=traffic_blocked, measured_front=self.measured_front())
+            speed, steering = self.curve_launch(speed, steering, keys, traffic_blocked or bool(link and link.braked))
+            if self.entry_plan is not None:
+                # A stationary steering hold must not wind up the next speed request.
+                self.selection.last_speed = speed
+                m.out_speed = min(m.out_speed, speed)
             if m.armed and speed > 0:
                 self.start_marker('POSITIVE_REQUEST', speed_mps=speed)
+            if m.armed and (speed > 0 or self.entry_plan and self.entry_latched):
                 if not self.ever_armed:
                     # E permits waiting; start the physical sequence only when a
                     # source actually supplies motion, rechecking neutral at that instant.
@@ -731,7 +864,13 @@ class HighbayAdapter(Adapter):
                     or ('OBSERVE_ONLY' if self.dry else 'AWAIT_OPERATOR'))
         if self.modular_stack:
             now = self.now()
-            values.update(brake_release_failure=self.release_failure, command_source=self.selection.source, stop_sign=m.stop_sign, permit_latched=m.armed,
+            actual_front = self.measured_front()
+            values.update(entry_front_rad=actual_front, entry_target_rad=self.entry_target if self.entry_plan else None,
+                          entry_band_rad=self.entry_plan, entry_epoch=self.entry_epoch,
+                          entry_stamp_s=m.lane.stamp if self.entry_plan and m.lane else None,
+                          entry_wheel_reports=self.presteer_count,
+                          curve_entry_status=(self.entry_status if m.handoff else getattr(m.lane,'entry_detail','') or '等待当前边界'),
+                          override_clear_status=self.override_clear_status, brake_release_failure=self.release_failure, command_source=self.selection.source, stop_sign=m.stop_sign, permit_latched=m.armed,
                           brake_latched=bool(link and link.braked), auto_reauth_required=m.auto_reauth,
                           range_available=m.range_available(now), scan_stamp_s=m.scan_stamp,
                           stop_observation_stamp_s=m.objects_stamp,
@@ -747,6 +886,8 @@ class HighbayAdapter(Adapter):
         if m.recover_lane:
             now = self.now()
             if m.state in ('WAIT_LANE_RECOVERY','CACHED_PATH'):
+                if self.measured_path:
+                    values['motion_feedback_reason'] = self.measured_path.motion_reason
                 values.update(self.last_preview)
             values.update(first_degradation=m.recovery_reason if m.wait_lane_recovery else None,
                           path_source=m.lane.mode if m.lane else 'none',

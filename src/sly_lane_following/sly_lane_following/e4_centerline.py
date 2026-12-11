@@ -104,6 +104,8 @@ class CenterlineNode(LaneNode):
                 candidates, roles, self.servo.projector,
                 self.current_camera, self.current_mask, self.detector.cfg['row_step'])
         frame = path_frame(stamp_ns(header), header.frame_id, result, epoch)
+        if control.get('curve_entry_sides') and frame['valid']:
+            frame['curve_entry_sides'] = control['curve_entry_sides']
         if control.get('turn_evidence') == 'motion_matched_island':
             frame['handoff_evidence'] = dict(current_side=control['observed_role'],
                                              opposite_observation_ns=control['opposite_observation_ns'])

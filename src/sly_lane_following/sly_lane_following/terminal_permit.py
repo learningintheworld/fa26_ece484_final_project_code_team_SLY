@@ -106,7 +106,7 @@ class OperatorLink(TerminalLink):
         self.braked = False
         return super().drop()
 
-    def poll(self, arm, resume):
+    def poll(self, arm, resume, clear=None):
         now = time.monotonic()
         if self.peer is not None and now - self.last > TIMEOUT:
             return 'OPERATOR_LOST' if self.drop() else None
@@ -134,6 +134,11 @@ class OperatorLink(TerminalLink):
                 if not 0 <= time.monotonic()-stamp <= TIMEOUT or (self.started and stamp <= self.last):
                     raise ValueError('invalid input time')
                 self.last = stamp
+                if not self.started and action == b'CLEAR_OVERRIDE' and clear is not None:
+                    ok, reason = clear()
+                    self.peer.send((('CLEAR ' if ok else 'CLEAR_REFUSED ') + reason).encode())
+                    self.drop()
+                    return None
                 if not self.started and action == b'START':
                     self.started = True
                     ok, reason = arm()

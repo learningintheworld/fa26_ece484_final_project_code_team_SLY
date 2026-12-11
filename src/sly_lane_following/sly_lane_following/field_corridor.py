@@ -3,6 +3,7 @@ import copy
 
 import numpy as np
 
+from .footprint import BODY_HALF_M
 from .geometry import pursuit_target, smooth_boundary
 from .exit_handoff import observed_exit
 from .handoff import near_evidence, relative_to_path
@@ -67,6 +68,7 @@ class FieldCorridor(ObservedCorridor):
         super().reset()
         self.outer_id = self.outer_stamp = self.outer_points = None
         self.pending_outer = None
+        self.launch_ids = None
         self.outer_count = 0
         self.exit_witness = None
         self.returning_pair = None
@@ -223,9 +225,53 @@ class FieldCorridor(ObservedCorridor):
         # can still be associated by geometry until its own timestamps expire.
         self.island, self.island_handoff = witness, handoff
 
+    def launch_pair(self, result, curves):
+        """At a multi-lane cold start require a unique adjacent pair enclosing the ego approach."""
+        if self.outer_side == 'off' or (self.ids and not self.launch_ids):
+            return result
+        if len(curves) < 3:
+            self.launch_ids = None
+            return result
+        # Compare both directly measured edges at common forward stations.
+        # Check where their near tangent reaches the axle. The extrapolation
+        # identifies the ego corridor only; it never extends the driving path.
+        choices = []
+        for left, a in curves.items():
+            for right, b in curves.items():
+                if left == right:
+                    continue
+                distance = signed_separation(a,b)
+                if distance is None or abs(distance-self.site_width) > self.cfg['width_change_max_m']:
+                    continue
+                lo = max(a[0,0], b[0,0])
+                hi = min(a[-1,0], b[-1,0], lo+1.5)
+                if hi-lo < .6 or lo > self.cfg['single_observed_target_max_m']:
+                    continue
+                x = np.linspace(lo,hi,7)
+                left_y,right_y = np.interp(x,a[:,0],a[:,1]),np.interp(x,b[:,0],b[:,1])
+                center = (left_y+right_y)/2
+                slope = (center[-1]-center[0])/(hi-lo)
+                if (abs(slope) > np.tan(np.radians(25)) or
+                        abs(center[0]-slope*lo)/np.hypot(1,slope) > self.site_width/2-BODY_HALF_M-self.site_radius):
+                    continue
+                if any(c[0,0]<=lo and c[-1,0]>=hi and
+                       np.all((np.interp(x,c[:,0],c[:,1])>right_y+self.site_radius) &
+                              (np.interp(x,c[:,0],c[:,1])<left_y-self.site_radius))
+                       for key,c in curves.items() if key not in (left,right)):
+                    continue
+                choices.append((left,right))
+        if len(choices)==1 and (not self.launch_ids or self.launch_ids==choices[0]):
+            self.launch_ids=choices[0]
+            ids=list(self.launch_ids)
+            return dict(result,selected=ids,pairs=[dict(ids=ids)],vision_valid=True,reason='FIELD_EGO_PAIR')
+        if self.launch_ids or len(choices) > 1:
+            # Keep waiting for support before accepting a competing image pair.
+            return dict(result,selected=[],pairs=[],vision_valid=False,reason='AMBIGUOUS_CORRIDOR')
+        return result
+
     def compute(self, result, stamp, camera):
         curves = self.perimeter(result, stamp, camera)
-        frame = dict(result, _field_curves=curves)
+        frame = dict(self.launch_pair(result, curves), _field_curves=curves)
         try:
             path, meta = super().compute(frame, stamp, camera)
         except ValueError as exc:
@@ -420,6 +466,31 @@ class FieldCorridor(ObservedCorridor):
         return valid[0] if len(valid) == 1 else None
 
     def choose(self, result, stamp, camera, old, by, base, reason):
+        # A pair can briefly span two lanes at an intersection even when its
+        # tracker IDs survive. Screen the actual near paint before ranking it.
+        if base and len(by) >= 3 and old.previous_path is not None and len(old.ids) == 2:
+            points, meta = base
+            if meta.get('observation_mode') in ('dual', 'mixed_near_left', 'mixed_near_right'):
+                trapped = near_evidence(by.values(), points, self.site_width, self.projector,
+                                        camera, self.cfg['single_observed_target_max_m'])['conflict']
+                motion = result.get('_field_motion')
+                reference = None
+                if motion and 0 < stamp - old.previous_path_stamp <= 150_000_000:
+                    try:
+                        reference = motion(old.previous_path, old.previous_path_stamp)
+                    except ValueError:
+                        pass
+                mismatch = reference is not None and agreement(points, reference, self.cfg['center_agreement_m']) is False
+                if trapped or mismatch:
+                    # Use only a previously identified side supported in the same
+                    # corridor. An unrelated second pair cannot justify a switch.
+                    fallback = super().choose(result, stamp, camera, old, by, None, 'WIDTH_CHANGED')
+                    side = fallback[1].get('observed_role') or fallback[1]['observation_mode'].removeprefix('single_')
+                    if (reference is None or old.ids.get(side) is None or
+                            fallback[1].get('observed_id') != old.ids[side] or
+                            agreement(fallback[0], reference, self.cfg['center_agreement_m']) is not True):
+                        raise ValueError('CENTER_TEMPORAL_DISAGREEMENT')
+                    return fallback
         normal = None
         try:
             normal = super().choose(result, stamp, camera, old, by, base, reason)
@@ -494,5 +565,14 @@ class FieldCorridor(ObservedCorridor):
                 identity = meta.get('observed_id')
                 self.anchor_role = next(((side,key) for side,key in self.ids.items()
                                          if key == identity and (side,key) in self.last_signed),None)
+        # Only currently observed, geometrically signed ego boundaries qualify
+        # to establish a curved launch. Registration/cached paths cannot seed it.
+        sides = sorted(side for side, key in self.ids.items()
+                       if (side, key) in self.last_signed and self.current_tracks.get(key, {}).get('count', 0) >= 3)
+        mode = meta.get('observation_mode', '')
+        single = mode.removeprefix('single_')
+        supported_near = mode.removeprefix('mixed_near_') if mode.startswith('mixed_near_') else single
+        if not meta.get('turn_evidence') and (len(sides) == 2 or sides == [supported_near]):
+            meta['curve_entry_sides'] = sides
         meta['field_perimeter'] = diag.copy()
         self.exit_witness = meta.pop('_exit_witness', None)

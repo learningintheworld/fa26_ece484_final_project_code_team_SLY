@@ -18,6 +18,10 @@ class PursuitNode(Node):
         default = Path(get_package_share_directory('sly_lane_following'))/'config/e4_pure_pursuit.yaml'
         config = self.declare_parameter('control_config', str(default)).value
         self.follower = PathFollower(load_control_config(config))
+        self.wheel = None
+        if 'field_width_m' in self.follower.servo.cfg:
+            from pacmod2_msgs.msg import SystemRptFloat
+            self.create_subscription(SystemRptFloat, '/pacmod/steering_rpt', self.on_wheel, 10)
         self.output = self.create_publisher(String, '/sly/auto/frame', 2)
         self.request = None
         if not self.declare_parameter('perception_only', False).value:
@@ -28,6 +32,17 @@ class PursuitNode(Node):
         self.create_timer(.2, self.report)
         self.valid = False
         self.last_clock = self.get_clock().now().nanoseconds
+
+    def on_wheel(self, msg):
+        from .e4_continuation import front_angle
+        stamp = msg.header.stamp.sec * 10**9 + msg.header.stamp.nanosec
+        if self.wheel and stamp <= self.wheel[0]:
+            return
+        try:
+            angle = front_angle(msg.output)
+        except ValueError:
+            angle = None
+        self.wheel = (stamp, angle)
 
     def report(self):
         now = self.get_clock().now().nanoseconds
@@ -47,7 +62,8 @@ class PursuitNode(Node):
                     (stamp == self.last_stamp and path['valid'])):
                 return
             now = self.get_clock().now().nanoseconds
-            frame = self.follower.follow(path, now)
+            angle = self.wheel[1] if self.wheel and 0 <= stamp-self.wheel[0] <= 100_000_000 else None
+            frame = self.follower.follow(path, now, measured_front=angle)
             wire = json.dumps(frame, allow_nan=False)
             self.output.publish(String(data=wire))
             # A clock-skewed replay must not advance the watermark into the future.

@@ -70,7 +70,7 @@ def process_specs(session):
     snapshot.write_text(yaml.safe_dump(cfg,sort_keys=False))
     if session.modular:
         geometry = CONFIG/'e4_pure_pursuit.yaml'
-        if getattr(session, 'field_outer', None):
+        if getattr(session, 'field_outer', None) in ('left', 'right', 'off'):
             profile = yaml.safe_load(geometry.read_text())
             profile.update(yaml.safe_load((CONFIG/'gem07_field_width.yaml').read_text()))
             profile['field_outer_side'] = session.field_outer
@@ -79,6 +79,8 @@ def process_specs(session):
             profile['speed_limit_profile'] = str((CONFIG/profile['speed_limit_profile']).resolve())
             geometry = session.out/'field_control.yaml'
             geometry.write_text(yaml.safe_dump(profile))
+        print('GEM07 field:', getattr(session, 'field_outer', None) or 'generic',
+              f"{profile['field_width_m']:.4f} m" if geometry.name == 'field_control.yaml' else 'generic lane width', flush=True)
         commands['centerline'] = module('e4_centerline', config=snapshot, control_config=geometry,
                                         footprint_diagnostics=str(session.diagnostics).lower(),
                                         e4_motion_preview=str(session.observe or session.diagnostics).lower())
@@ -479,7 +481,7 @@ def parse_args():
     parser.add_argument('--perception-only',action='store_true',help=argparse.SUPPRESS)
     parser.add_argument('--lidar-mode', choices=('clearance','stop-range'), default='stop-range',
                         help='stop-range uses LiDAR for STOP ranging only on a supervised marked course')
-    parser.add_argument('--field-outer', choices=('left', 'right', 'off'),
+    parser.add_argument('--field-outer', choices=('left', 'right', 'off', 'generic'),
                         help='enable GEM07 field width; specify perimeter side in travel direction or off for width only')
     parser.add_argument('--stop-sign', action='store_true', help='enable STOP events confirmed by RGB and LiDAR')
     parser.add_argument('--stack',action='store_true',help=argparse.SUPPRESS)
@@ -503,6 +505,8 @@ def parse_args():
         parser.error('stack uses operator permission; session supports joystick or legacy keyboard permission.')
     if args.field_outer and not (args.perception_only or (args.stack and args.permit=='operator')):
         parser.error('--field-outer requires modular stack or perception')
+    if args.field_outer is None and (args.perception_only or (args.stack and args.permit == 'operator')):
+        args.field_outer = 'right'
     if args.stop_sign and not (args.stack and args.permit=='operator'):
         parser.error('--stop-sign is available on the modular stack')
     if args.stack and args.device=='cpu' and not args.observe:

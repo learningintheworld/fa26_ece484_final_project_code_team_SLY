@@ -82,10 +82,27 @@ def make_reference(incoming, chosen, rival, width, steering, wheelbase):
     return measured.copy(), False
 
 
+def same_arm(previous, current, tolerance):
+    if min(len(previous), len(current)) < 2:
+        return False
+    separation = np.linalg.norm(previous[:,None] - current[None], axis=2)
+    matches = np.flatnonzero(separation.min(axis=1) <= tolerance)
+    for run in contiguous(matches):
+        if len(run) < 2:
+            continue
+        first, last = separation[run[[0,-1]]].argmin(axis=1)
+        delta = previous[run[-1]] - previous[run[0]]
+        if (last > first and np.linalg.norm(delta) >= .30 and
+                unit(delta) @ unit(current[last]-current[first]) >= .9):
+            return True
+    return False
+
+
 class TurnReference:
     def __init__(self):
         self.current_arm=None
         self.snapshot=None
+        self.previous=[]
         self.cursor=None
 
     def remember_station(self, stamp, path, role, lookahead):
@@ -106,12 +123,34 @@ class TurnReference:
         route=make_reference(approach,strip(chosen),strip(other),geo.site_width,
                              geo.cfg['max_steering'],geo.cfg['wheelbase'])
         if route is not None:
+            if self.snapshot is not None and self.snapshot[1] == epoch and self.snapshot[4] == sign:
+                self.previous = ([self.snapshot] + self.previous)[:11]
+            else:
+                self.previous = []
             self.snapshot=(stamp,epoch,route[0],list(arms),sign,route[1],approach.copy())
 
     def consume(self,result,stamp,geo,camera):
         if self.snapshot is None or '_field_motion' not in result:
             return
-        origin,epoch,stored,arms,sign,joined,approach=self.snapshot
+        for candidate in [self.snapshot, *self.previous]:
+            if candidate[1] != self.snapshot[1] or candidate[4] != self.snapshot[4]:
+                continue
+            if candidate is not self.snapshot:
+                move = result['_field_motion']
+                try:
+                    if not all(same_arm(move(a, candidate[0]), move(b, self.snapshot[0]), 2*geo.site_radius)
+                               for a,b in zip(candidate[3], self.snapshot[3])):
+                        continue
+                except ValueError:
+                    continue
+            accepted = self._registered(candidate, result, stamp, geo, camera)
+            if accepted is False:  # A contradictory visible divider vetoes all older references.
+                return
+            if accepted is not None:
+                return accepted
+
+    def _registered(self, snapshot, result, stamp, geo, camera):
+        origin,epoch,stored,arms,sign,joined,approach=snapshot
         if not 0<stamp-origin<=3_000_000_000:
             return
         move=lambda points:result['_field_motion'](points,origin)
@@ -140,7 +179,7 @@ class TurnReference:
         points=curve[ix]
         from .handoff import near_evidence
         if near_evidence(result['candidates'],points,geo.site_width,geo.projector,camera,cap)['conflict']:
-            return
+            return False
         return points,dict(observation_mode='field_turn_reference',turn_evidence='registered_reference',
                            reference_stamp_ns=origin,reference_epoch=epoch,reference_travel_m=float(traveled),
                            reference_joined=joined,lane_width_m=geo.site_width,width_updated=False,

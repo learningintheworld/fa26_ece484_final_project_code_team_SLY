@@ -13,7 +13,7 @@ from sensor_msgs.msg import Joy
 from std_srvs.srv import SetBool
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from .gem07_cruise import CruiseControl
-from .control import CommandGate, front_to_steering_wheel
+from .control import CommandGate, front_to_steering_wheel, inside_entry_band
 
 
 class Adapter(Node):
@@ -43,6 +43,21 @@ class Adapter(Node):
         self.keyboard_session=''
         self.key_stamp=-math.inf
         self.request=None;self.received=-math.inf;self.feedback_time=-math.inf
+        self.front_report = None
+        self.global_stamp_ns = -1
+        self.clear_pending_ns = None
+        self.override_clear_status = ''
+        self.entry_plan = None
+        self.entry_status = ''
+        self.presteer_first_ns = None
+        self.presteer_samples = []
+        self.presteer_count = 0
+        self.entry_epoch = None
+        self.presteer_due = 0.
+        self.rehold_stamp_ns = None
+        self.rehold_confirmed = False
+        self.entry_target = 0.
+        self.entry_latched = False
         self.speed=0.;self.override=False;self.report_times={};self.enabled_report=False;self.bus_fault=False
         self.brake=0.;self.gear=0;self.deadman=False;self.joy_time=-math.inf
         self.cfg={};self.pubs={};self.last_tick=None;self.ever_armed=False
@@ -206,9 +221,25 @@ class Adapter(Node):
             if self.e4_state == 'STARTING' and self.speed > 0.:
                 self.set_e4_state('DRIVING')
     def on_global(self,m):
+        stamp = m.header.stamp.sec * 10**9 + m.header.stamp.nanosec
+        if stamp <= self.global_stamp_ns and self.modular_stack:
+            if m.override_active:
+                self.override = True
+            return
+        self.global_stamp_ns = stamp
         self.override=bool(m.override_active);self.enabled_report=bool(m.enabled)
         self.bus_fault=any(getattr(m,k) for k in ('veh_can_timeout','str_can_timeout','brk_can_timeout','usr_can_timeout','user_can_read_errors'))
         self.report_times['global']=self.feedback_receipt(m)
+        if (self.clear_pending_ns is not None and stamp > self.clear_pending_ns
+                and math.isfinite(self.report_times['global'])):
+            if self.bus_fault or self.enabled_report:
+                self.clear_pending_ns = None
+                self.override_clear_status = '清除中止：总线故障或线控已使能'
+            elif not self.override:
+                self.clear_pending_ns = None
+                self.override_clear_status = '接管已清除，仍未许可'
+        elif self.override and self.override_clear_status == '接管已清除，仍未许可':
+            self.override_clear_status = '接管再次出现，仍未许可'
     def report(self,key,m):
         if self.modular_stack and self.e4_state == 'RELEASING_BRAKE':
             if key == 'gear' and m.output != 3:
@@ -228,7 +259,30 @@ class Adapter(Node):
             self.report_times[key] = -math.inf
             return
         self.report_times[key]=self.feedback_receipt(m)
-        if key=='brake':self.brake=float(m.output)
+        if key == 'steering' and self.modular_stack:
+            from .e4_continuation import front_angle
+            stamp = m.header.stamp.sec*10**9 + m.header.stamp.nanosec
+            try:
+                angle = front_angle(m.output)
+            except ValueError:
+                angle = None
+            if self.front_report is not None and stamp < self.front_report[0]:
+                self.report_times[key] = -math.inf
+                self.presteer_samples.clear()
+                self.presteer_count = 0
+            if self.front_report is None or stamp > self.front_report[0]:
+                self.front_report = stamp, angle
+                if self.e4_state == 'PRESTEERING' and self.presteer_first_ns is not None:
+                    if stamp > self.presteer_first_ns and math.isfinite(self.report_times[key]):
+                        self.presteer_samples = (self.presteer_samples + [(stamp, angle)])[-2:]
+                    else:
+                        self.presteer_samples.clear()
+        if key == 'brake':
+            self.brake = float(m.output)
+            if self.modular_stack and self.e4_state == 'REHOLDING' and self.rehold_stamp_ns is not None:
+                stamp = m.header.stamp.sec*10**9 + m.header.stamp.nanosec
+                self.rehold_confirmed = (stamp > self.rehold_stamp_ns and math.isfinite(self.report_times[key])
+                                         and self.brake > .5)
         if key=='gear':self.gear=int(m.output)
     def on_joy(self,m):
         button=int(self.cfg.get('deadman_button',4))
@@ -327,6 +381,8 @@ class Adapter(Node):
         self.e4_state=state;self.phase_at=self.age_clock()
         if self.modular_stack:
             if state == 'ENABLING':
+                self.presteer_due = 0.
+                self.presteer_first_ns = None
                 self.cruise = CruiseControl()
                 self.cruise_diagnostics.clear()
             self.start_marker('PHASE_' + state)
@@ -337,15 +393,38 @@ class Adapter(Node):
             self.start_marker('BRAKE_RELEASE_ABORTED', reason=reason)
         self.gate.disarm(reason)
 
-    def global_command(self,enabled):
+    def measured_front(self):
+        report = getattr(self, 'front_report', None)
+        if report and 0 <= self.now()-report[0]*1e-9 <= .5 and self.age_clock()-self.report_times.get('steering', -math.inf) <= .5:
+            return report[1]
+        return None
+
+    def global_command(self,enabled, *, clear=False):
         GlobalCmd=self.types[0]
-        msg=GlobalCmd(enable=enabled,clear_override=False)
+        msg=GlobalCmd(enable=enabled,clear_override=clear,ignore_override=False)
         msg.header.stamp=self.get_clock().now().to_msg()
         self.pubs['global'].publish(msg)
 
     def send_e4(self,speed,steering):
         _,FloatCmd,IntCmd,SteerCmd=self.types
         age=self.age_clock()
+        if self.modular_stack and self.e4_state in ('PRESTEERING', 'REHOLDING'):
+            reason = ''
+            if self.entry_plan is None or not self.mission.armed:
+                reason = 'CURVE_ENTRY_REQUEST_WITHDRAWN'
+            elif self.measured_front() is None:
+                reason = 'CURVE_WHEEL_FEEDBACK_UNAVAILABLE'
+            elif not (self.enabled_report and self.gear == 3 and abs(self.speed) < .05):
+                reason = 'CURVE_HOLD_LOST'
+            elif self.e4_state == 'PRESTEERING' and self.brake <= .5:
+                reason = 'CURVE_HOLD_LOST'
+            elif self.e4_state == 'REHOLDING' and age-self.phase_at >= 3.:
+                reason = 'CURVE_REHOLD_TIMEOUT'
+            elif self.presteer_due and age >= self.presteer_due:
+                reason = 'CURVE_STEERING_TIMEOUT'
+            if reason:
+                self.entry_status = reason
+                self.gate.disarm(reason)
         if self.e4_state == 'RELEASING_BRAKE':
             if self.override:
                 self.abort_brake_release('MANUAL_OVERRIDE')
@@ -431,6 +510,10 @@ class Adapter(Node):
                 if fresh('gear') and self.report_times['gear']>=self.phase_at and self.gear==3:
                     if not self.modular_stack:
                         self.set_e4_state('DRIVING')
+                    elif getattr(self, 'entry_plan', None) and self.entry_latched:
+                        self.presteer_first_ns = None
+                        self.presteer_count = 0
+                        self.set_e4_state('PRESTEERING')
                     elif not speed > 0.:
                         self.abort_brake_release('FORWARD_REQUEST_WITHDRAWN')
                     else:
@@ -438,6 +521,43 @@ class Adapter(Node):
                         self.release_last_ns = self.release_count = 0
                         self.set_e4_state('RELEASING_BRAKE')
                         brake = 0.
+        elif state == 'REHOLDING':
+            # Stay at zero throttle until a report collected after reapplying the brake.
+            if self.rehold_stamp_ns is None:
+                self.rehold_stamp_ns = self.get_clock().now().nanoseconds
+            elif self.rehold_confirmed:
+                self.presteer_first_ns = None
+                self.presteer_count = 0
+                self.set_e4_state('PRESTEERING')
+        elif state == 'PRESTEERING':
+            lo, hi = self.entry_plan
+            actual = self.measured_front()
+            if self.presteer_first_ns is None:
+                self.presteer_first_ns = self.get_clock().now().nanoseconds
+                self.presteer_samples.clear()
+                self.presteer_count = 0
+                shaft_delta = abs(front_to_steering_wheel(self.entry_target)-front_to_steering_wheel(actual))
+                if not self.presteer_due:
+                    self.presteer_due = age + 1. + 2*max(shaft_delta/self.cfg['steering_wheel_rate'],
+                                                        abs(self.entry_target-actual)/self.selection.steering_rate)
+                self.presteer_command = actual
+                self.presteer_last = age
+                self.start_marker('PRESTEER_REQUESTED', requested=self.entry_target, measured=actual)
+            step = self.selection.steering_rate * min(.1, max(0., age-self.presteer_last))
+            self.presteer_last = age
+            self.presteer_command += max(-step,min(step,self.entry_target-self.presteer_command))
+            self.pubs['steering'].publish(SteerCmd(angular_position=front_to_steering_wheel(self.presteer_command),
+                                                   angular_velocity_limit=self.cfg['steering_wheel_rate']))
+            self.presteer_count = sum(a is not None and inside_entry_band(a, (lo, hi)) and 0 <= self.now()-s*1e-9 <= .5
+                                      for s,a in self.presteer_samples)
+            if self.presteer_count == 2 and inside_entry_band(actual, (lo, hi)):
+                self.start_marker('PRESTEER_CONFIRMED', measured=actual)
+                self.selection.last_steer = actual
+                self.entry_latched = False
+                self.release_after_ns = None
+                self.release_last_ns = self.release_count = 0
+                self.set_e4_state('RELEASING_BRAKE')
+                brake = 0.
         elif state == 'RELEASING_BRAKE':
             brake = 0.
         elif state in ('STARTING','DRIVING'):

@@ -109,6 +109,12 @@ class CommandGate:
         self.enabled=False;self.reason=reason
 
 
+def inside_entry_band(angle, band):
+    """Ignore only floating-point roundoff in the calibrated shaft/front conversion."""
+    lo, hi = band
+    return lo - 1e-12 <= angle <= hi + 1e-12
+
+
 def front_to_steering_wheel(front_radians):
     # Source: UIUC gem_odometry_control/pure_pursuit_odom.py front2steer.
     # Vehicle-specific mapping; physical e4 direction/range must be verified.

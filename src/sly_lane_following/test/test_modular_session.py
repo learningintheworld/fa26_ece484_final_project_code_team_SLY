@@ -32,6 +32,15 @@ def test_cli_default_and_legacy_selection(module, monkeypatch):
         assert (args.permit, args.stop_sign) == (permit, sign)
 
 
+@pytest.mark.parametrize('flags, expected', [
+    (['--stack'], 'right'), (['--perception-only'], 'right'), (['--stack','--permit','terminal'], None),
+    (['--stack','--field-outer','left'], 'left'), (['--perception-only','--field-outer','off'], 'off'),
+    (['--stack','--field-outer','generic'], 'generic')])
+def test_field_outer_cli(module, monkeypatch, flags, expected):
+    monkeypatch.setattr(sys, 'argv', ['e4_session.py', *flags])
+    assert module.parse_args().field_outer == expected
+
+
 def test_optional_inputs_and_child_exits_leave_supervisor_alive(tmp_path, monkeypatch, module):
     monkeypatch.setenv('SLY_STOP_WEIGHTS', str(tmp_path / 'missing_stop.pt'))
     monkeypatch.setenv('SLY_ROAD_USER_WEIGHTS', str(tmp_path / 'missing_road.pt'))

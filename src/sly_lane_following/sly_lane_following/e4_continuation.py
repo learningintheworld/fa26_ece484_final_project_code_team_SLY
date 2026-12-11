@@ -19,6 +19,7 @@ def front_angle(wheel):
 class MeasuredPath:
     def __init__(self, cfg):
         self.cfg = cfg
+        self.motion_reason = 'NO_MOTION_FEEDBACK'
         self.wheelbase = cfg['wheelbase']
         self.samples = deque(maxlen=800)
         self.gear = deque(maxlen=64)
@@ -49,15 +50,18 @@ class MeasuredPath:
             self.samples.clear()
             self.reference = None
         if gear != 3 or angle is None or not math.isfinite(speed) or speed < 0:
+            self.motion_reason = 'MISSING_FORWARD_MOTION_FEEDBACK'
             self.samples.clear()
             self.reference = None
             return None
         try:
             delta = front_angle(angle)
-        except ValueError:
+        except ValueError as exc:
+            self.motion_reason = str(exc)
             self.samples.clear()
             self.reference = None
             return None
+        self.motion_reason = 'OK'
         yaw_rate = speed*math.tan(delta)/self.wheelbase
         gyro = self.prior(self.gyro, stamp)
         self.samples.append((stamp,speed,delta,None if gyro is None else abs(gyro-yaw_rate)))

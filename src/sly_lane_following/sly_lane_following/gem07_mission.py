@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import json
 import math
+from typing import Optional
 
 from .lane_reidentification import measured_segment, same_near_path
 from .m4_mission import HighbayMission, Lane, LaneStartWindow, MAX_AGE
@@ -17,6 +18,14 @@ class ObservedLane(Lane):
     outer_stamp_ns: int = 0
     turn_verified: bool = False
     reference_stamp_ns: int = 0
+    registered_prefix: bool = False
+    entry_bands: tuple = ()
+    entry_detail: str = ''
+    curve_entry_verified: bool = False
+    curve_entry_crawl_mps: Optional[float] = None
+
+    def aligned(self):
+        return super().aligned() or (self.curve_entry_verified and not self.error())
 
 
 def decode_auto_frame(payload, max_speed, max_steering):
@@ -70,6 +79,25 @@ def decode_auto_frame(payload, max_speed, max_steering):
                     or evidence.get('current_side') != lane.mode[7:]):
                 raise ValueError('INVALID_TURN_EVIDENCE')
             lane.outer_stamp_ns = outer
+    lane.curve_entry_verified = (data.get('curve_entry_verified') is True and data.get('source') == 'current'
+                                 and bool(data.get('curve_entry_sides')) and not lane.outer_stamp_ns)
+    lane.entry_detail = str(data.get('curve_entry_reason', ''))
+    bands = data.get('entry_front_bands', [])
+    if not isinstance(bands, list) or len(bands) > 71:
+        raise ValueError('INVALID_ENTRY_BANDS')
+    for pair in bands:
+        if (not isinstance(pair,list) or len(pair) != 2 or
+                not all(type(v) in (float,int) and math.isfinite(v) for v in pair) or
+                not -max_steering <= pair[0] < pair[1] <= max_steering):
+            raise ValueError('INVALID_ENTRY_BANDS')
+    if data.get('source') == 'current' and data.get('curve_entry_sides') and not lane.outer_stamp_ns:
+        lane.entry_bands = tuple(map(tuple,bands))
+    crawl = data.get('curve_entry_crawl_mps')
+    if crawl is not None:
+        if type(crawl) not in (float, int) or not 0 < crawl <= .2 or not lane.curve_entry_verified:
+            raise ValueError('INVALID_CURVE_ENTRY_SPEED')
+        if not Lane.aligned(lane):
+            lane.curve_entry_crawl_mps = crawl
     lane.measured_near_path = measured_segment(data)
     return lane
 
@@ -109,6 +137,8 @@ class Gem07Mission(HighbayMission):
         if (previous_reference and not lane.error() and self.handoff and lane.epoch!=self.recovery_epoch
                 and not self.wait_lane_recovery):
             self.begin_lane_wait('LANE_IDENTITY_RECONFIRM_REQUIRED')
+        if getattr(lane, 'curve_entry_crawl_mps', None) and abs(self.speed) > lane.curve_entry_crawl_mps:
+            lane.curve_entry_verified = False
         self.start_window.observe(lane, receipt)
         if lane.error() or not lane.aligned() or lane.epoch is None:
             self.start_window.frames = 0
@@ -149,6 +179,23 @@ class Gem07Mission(HighbayMission):
                 and self.recovery_started is not None and 0 <= now-self.recovery_started < 20.
                 and not self.health(now) and self.zero_pending is None and self.event_station is None
                 and not self.range_wait and self.range_misses == 0)
+
+    def can_follow_prefix(self, now, motion, operator_free):
+        return self.rolling_handback(now, operator_free) and self.prefix_has_room(now, motion)
+
+    def prefix_has_room(self, now, motion):
+        lane = self.lane
+        if (not lane or lane.error()
+                or not getattr(lane, 'registered_prefix', False) or lane.epoch != self.recovery_epoch
+                or not 0 <= now-lane.stamp <= .1 or motion is None or not motion.samples):
+            return False
+        stamp, observed_speed, _, _ = motion.samples[-1]
+        if not 0 <= now-stamp <= .1 or now-lane.reference_stamp_ns*1e-9 > 3.:
+            return False
+        speed = max(abs(self.speed), abs(observed_speed))
+        stopping = .35 + speed*.5 + speed**2/(2*.35)
+        available = lane.path[-1][0] - self.front - self.rear - speed*(now-lane.stamp)
+        return available >= stopping
 
     def stationary_handback(self, now, operator_free):
         return (operator_free and self.armed and self.handoff and self.wait_lane_recovery
@@ -367,12 +414,16 @@ class CommandSelection:
         self.stamp = None
         self.source = 'DISARMED'
         self.handback = False
+        self.curve_entry_limit = None
+        self.manual_angle = None
 
-    def select(self, now, mission, auto, keys, braked, *, traffic_blocked=False):
+    def select(self, now, mission, auto, keys, braked, *, traffic_blocked=False, measured_front=None):
         dt = max(0., min(.1, now-self.stamp)) if self.stamp is not None else 0.
         self.stamp = now
         if not mission.armed or braked or traffic_blocked:
             self.last_speed = 0.
+            self.curve_entry_limit = None
+            self.manual_angle = None
             self.source = ('DISARMED' if not mission.armed else
                            'OPERATOR_BRAKE' if braked else 'TRAFFIC_WAIT')
             self.handback = mission.armed
@@ -381,6 +432,8 @@ class CommandSelection:
         lane = mission.lane
         current = bool(lane and not lane.error() and -.05 <= now-lane.stamp <= MAX_AGE
                        and lane.aligned() and mission.handoff and not mission.wait_lane_recovery)
+        if 'W' not in keys:
+            self.manual_angle = None
         if set(keys) & {'W', 'A', 'D'}:
             self.handback = True
             if 'W' in keys:
@@ -388,17 +441,32 @@ class CommandSelection:
                 if mission.event_station is not None:
                     desired = min(desired, speed)
                 speed = min(desired, self.last_speed+.2*dt)
-                if not current:
-                    steer = 0.
-            if set(keys) & {'A', 'D'}:
+                if self.manual_angle is None:
+                    self.manual_angle = measured_front if measured_front is not None else self.last_steer
+                    self.last_steer = self.manual_angle
+                direction = int('A' in keys)-int('D' in keys)
+                self.manual_angle = max(-self.max_steer, min(self.max_steer,
+                    self.manual_angle + direction*self.steering_rate*dt))
+                steer = self.manual_angle
+            if 'W' not in keys and set(keys) & {'A', 'D'}:
                 steer = (int('A' in keys)-int('D' in keys))*self.max_steer
                 if 'W' not in keys and abs(mission.speed) < .01 and self.last_speed == 0.:
                     speed = 0.
             self.source = 'KEYBOARD' if 'W' in keys else 'KEYBOARD_STEERING'
-        elif self.handback and not current:
+        elif (self.handback and (not current or (getattr(lane, 'curve_entry_crawl_mps', None)
+                                 and abs(mission.speed) > lane.curve_entry_crawl_mps))):
             speed = steer = 0.
             self.source = 'WAIT_HANDBACK_PATH'
         else:
+            if current:
+                if self.last_speed <= 0 or self.handback:
+                    self.curve_entry_limit = getattr(lane, 'curve_entry_crawl_mps', None)
+                elif self.curve_entry_limit and not getattr(lane, 'curve_entry_crawl_mps', None):
+                    self.curve_entry_limit = None
+            if self.curve_entry_limit is not None:
+                speed = min(speed, self.curve_entry_limit)
+            if self.handback and current and measured_front is not None:
+                self.last_steer = measured_front
             self.handback = False
             self.source = 'AUTO' if speed > 0 else 'WAIT_AUTO'
         self.last_speed = min(self.max_speed, max(0., speed))
